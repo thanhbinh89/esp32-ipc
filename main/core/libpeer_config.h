@@ -18,7 +18,7 @@
  * Milliseconds of audio per RTP packet. The G.711-A path samples at 8 kHz, so
  * libpeer steps the timestamp by CONFIG_AUDIO_DURATION * 8000 / 1000 per packet
  * and the application must hand it exactly that many samples each time — see
- * AUDIO_READ_BYTES in app_config.h, which is derived from this.
+ * AUDIO_SAMPLES_PER_PACKET in app_config.h, which is derived from this.
  */
 #define CONFIG_AUDIO_DURATION 20
 

@@ -26,19 +26,21 @@ graph TD
     LP["peer task<br/>RTP -> SRTP -> ICE"]
     NET["Ethernet / Wi-Fi -> browser"]
 
-    MIC["ES8311 mic<br/>16-bit mono 8 kHz"]
+    MIC["ES8311<br/>left: microphone<br/>right: what it plays"]
+    VOICE["voice_clean()<br/>echo, noise, level"]
     G711["g711a[160]<br/>A-law, 20 ms"]
     ARING["libpeer audio ring"]
-    JIT["speaker jitter buffer<br/>160 ms of A-law"]
+    PLAY["playout ring<br/>PCM by RTP timestamp"]
     SPK["ES8311 DAC"]
 
     OV --> CSI --> CAPBUF --> PACE
     PACE -- "yes" --> OSDB --> CAPQ --> H264 --> VRING --> LP
     PACE -- "no: spare frame,<br/>if the detector is waiting" --> DETQ --> SAMPLE --> DL --> BSTORE
     BSTORE -- "x8, x4" --> OSDB
-    MIC --> G711 --> ARING --> LP
+    MIC --> VOICE --> G711 --> ARING --> LP
     LP --> NET
-    LP -- "PCMA from the browser" --> JIT --> SPK
+    LP -- "PCMA from the browser" --> PLAY --> SPK
+    SPK -. "reference" .-> MIC
 ```
 
 One rule shapes this picture: **the hardware encoder is the bottleneck, so nothing is
@@ -271,33 +273,46 @@ people went from 0.63 to 0.55-0.56, closer to the 0.5 threshold.
 
 ## 5. Audio path
 
-### 5.1 Uplink (device -> browser)
+The codec records and plays on one clock, so one task does both: for each 10 ms block that
+comes in, one goes out. That keeps playback a fixed 20 ms ahead of the loudspeaker without
+anything having to measure it. If the task is ever held up for longer than that, it empties
+both I2S rings and starts over, rather than staying behind.
+
+### 5.1 Uplink (device -> browser or server)
 
 ```mermaid
 sequenceDiagram
     autonumber
     participant ES as ES8311 + I2S0
-    participant AU as audio task
-    participant RB as libpeer audio ring
+    participant AU as audio task, core 1
+    participant VO as voice task, core 0
     participant PT as peer task
-    participant BR as browser
+    participant BR as far end
 
-    loop every 20 ms (paced by the blocking read)
-        AU->>ES: esp_codec_dev_read(codec, pcm, 320)
-        ES-->>AU: 160 int16 samples, mono 8 kHz
-        AU->>AU: G.711-A encode -> 160 B
-        AU->>RB: webrtc_send_audio() - memcpy, lock-free
-        PT->>RB: drained before video on every pass
-        PT->>BR: RTP PCMA (PT 8), 160 B payload
+    loop every 10 ms (paced by the blocking read)
+        ES-->>AU: 80 stereo frames: microphone, loudspeaker
     end
+    AU->>VO: s_recordings - every second time, 160 samples of each
+    VO->>VO: voice_clean(): echo canceller, noise suppressor, automatic level
+    VO->>VO: G.711-A encode -> 160 B
+    VO->>PT: webrtc_send_audio() - audio ring, drained before video on every pass
+    PT->>BR: RTP PCMA (PT 8), 160 B payload
 ```
 
-- 320 B PCM -> 160 B A-law: exactly one `CONFIG_AUDIO_DURATION` (20 ms) RTP packet. Both
-  sides derive from that one macro, so the payload can never disagree with the timestamp
-  step libpeer applies.
+- 160 samples are exactly one `CONFIG_AUDIO_DURATION` (20 ms) RTP packet. Both sides derive
+  from that one macro, so the payload can never disagree with the timestamp step libpeer
+  applies.
 - `cfg.audio_codec = CODEC_PCMA` in [task_webrtc.cpp](main/task/task_webrtc.cpp) is what
   makes the SDP advertise A-law; changing the encoder means changing that too.
-- The blocking I2S read is the only pacing in this task.
+- **The echo reference is exact.** The ES8311 sends back what its DAC is fed on the right
+  channel, bit for bit and in step with the microphone, so no delay has to be found or kept.
+- **The gain is applied last.** The codec amplifies by only 18 dB (`APP_AUDIO_MIC_GAIN`), so
+  that the loudspeaker cannot overdrive the microphone: an echo that clips is beyond
+  cancelling. The automatic level makes up for it, by up to 30 dB, once the echo is gone.
+- The canceller only runs while something is being played, and for 160 ms after. A stream to a
+  WHIP server never needs it.
+- In the first two seconds of the far end's voice after a start the canceller is still
+  learning, and lets nothing of the near end through meanwhile.
 - The peer task drains audio before video. A 1080p IDR is dozens of packets, and draining
   video first put a whole burst between two audio drains until the audio ring overflowed.
 
@@ -308,21 +323,52 @@ sequenceDiagram
     autonumber
     participant BR as browser
     participant PT as peer task
-    participant JB as jitter buffer (StreamBuffer)
-    participant SP as speaker task
+    participant PO as playout ring
+    participant AU as audio task
     participant ES as ES8311 DAC
 
     BR->>PT: RTP PCMA
-    PT->>PT: SRTP decrypt, strip the RTP header
-    PT->>JB: speaker_submit_g711a() - never blocks, drops if full
-    SP->>JB: xStreamBufferReceive() - blocks while nobody talks
-    SP->>SP: g711a_decode()
-    SP->>ES: esp_codec_dev_write()
+    PT->>PT: SRTP decrypt, read the RTP header
+    PT->>PO: playout_put(payload, timestamp) - decoded into the place the timestamp names
+    loop every 10 ms
+        AU->>PO: playout_get() - the next 80 samples, whatever the network did
+        AU->>ES: esp_codec_dev_write()
+    end
 ```
 
-`AUDIO_SPK_JITTER_MS` (160 ms) is the whole latency budget for talk-back. Nothing here
-resamples, so however full the buffer sits is how far behind real time the voice comes
-out. `task_speaker` logs overflow once a second rather than dropping in silence.
+How far behind the network to play is decided by the packets themselves
+([playout.c](main/core/playout.c)):
+
+| What happens | What is done |
+| --- | --- |
+| nothing left to play | wait, and play what comes late instead of dropping it: the delay grows by just that much |
+| for 2 s even the latest packet was more than 20 ms early | drop the surplus, a cycle of the voice at a time |
+| a packet is lost | repeat the voice's last cycle, fading out over 60 ms |
+| packets out of order, or twice | nothing: each sample has its place |
+| nothing for 1 s | stop, and begin anew with the next packet |
+
+### 5.3 What it does for a call
+
+Measured on 2026-12-26 on the board, over Ethernet, from a peer behind a TURN server. The
+round trip is that of the voice itself: from the peer through the network, the playout ring
+and the codec, and all the way back. "Before" is the version with a 160 ms FIFO in place of the
+playout ring. The bad network adds up to 30 ms of jitter, loses 3 % of the packets, doubles 2 %
+and stops once for 300 ms:
+
+| | Before | Now |
+| --- | --- | --- |
+| round trip, good network | 103-110 ms | 92-95 ms |
+| round trip, bad network | 126 ms, rising to 170-230 | 95-130 ms, and back there 6 s after the stop |
+| voice damaged, bad network | 20 % | 5 %, of which the lost packets are 3 |
+| echo, against the voice at the microphone | 22 dB louder | gone: digital silence |
+
+The echo in that last row was made in software, from what the codec really played and with a
+room's reflections, because the board had no loudspeaker. The voice next to the microphone
+arrived at -21 dBFS and a clarity of 0.89 (STOI) while both sides talked.
+
+While the far end talks the clean-up costs the rest a little: the encoder 0.7 ms per frame,
+which is one frame a second, and the detector 23 ms of the 55 it has to spare per frame. With
+nobody talking back the stream holds its 25 fps.
 
 ---
 
@@ -354,17 +400,17 @@ Except where it says otherwise, no radio was running for these numbers.
 
 ### Over Ethernet
 
-What a viewer of the WHIP server received on 2026-12-25, for a minute, from the default
+What a viewer of the WHIP server received on 2026-12-26, for a minute, from the default
 build: Raspberry Pi Camera V2, detector on, streaming over the cable with Wi-Fi on standby.
 
 | | |
 | --- | --- |
 | frame rate at the viewer | 24.8 fps |
-| video packets lost | 0 of 12,065 |
-| audio | 49.5 packets a second of 50 |
-| encode, per frame | 39.4 ms, never above 40.7 |
-| inference | 98-105 ms |
-| least DMA-capable RAM free | 27.0 KB |
+| video packets lost | 0 of 11,969 |
+| audio | 49.8 packets a second of 50 |
+| encode, per frame | 39.8 ms, 41.3 in the worst second |
+| inference | 101-115 ms |
+| least DMA-capable RAM free | 27.4 KB |
 
 ### With the real camera
 
@@ -482,7 +528,7 @@ the detector, not 5.6.
 | Sensor capture | 30 fps, paced to 25 |
 | Detection | 5 a second, from paced-out frames |
 | ESP-DL inference | 96-110 ms, plus 18 ms to sample the frame |
-| Audio | 50 packets/s each way, 20 ms each |
+| Audio | 50 packets/s each way, 20 ms each, handled in blocks of 10 |
 | `peer_connection_loop()` | every 1 ms while connecting, every 5 ms once connected |
 | `peer_signaling_loop()` | every 10 ms |
 | Stats log | 1 Hz |
@@ -535,6 +581,9 @@ graph TD
 | video ring full | `send_fail` | the network is not draining; the frame is lost |
 | network queue full for 50 ms, or no network | `cannot send, dropping packets` in the log, once | packets are dropped until one gets through again |
 | lost on the way | *(none)* | sent again when the receiver asks (NACK), if it is among the last 512 video packets |
+| audio ring full | `no room to send` in the log, once | the microphone is dropped until there is |
+| clean-up more than 80 ms behind | `clean-up too slow` in the log | 20 ms of the microphone are dropped |
+| far end's packet lost or too late | `ms of the far end's voice lost` in the log | covered by repeating the voice, see [5.2](#52-downlink-browser---device) |
 
 The 1 Hz stats line is the observability surface for all of this:
 

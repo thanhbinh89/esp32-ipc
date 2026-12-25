@@ -201,13 +201,10 @@ extern "C" {
 
 /* ---------------------------------------------------------------- audio ---- */
 
-/* One RTP packet worth of microphone PCM: CONFIG_AUDIO_DURATION ms of 8 kHz mono
- * int16. At the default 20 ms that is 160 samples -> 320 bytes in, 160 G.711-A
- * bytes out. Derived rather than hardcoded because libpeer advances the RTP
- * timestamp by exactly this much per packet. */
+/* One RTP packet of G.711, one byte per sample. Derived rather than hardcoded because
+ * libpeer advances the RTP timestamp by exactly this much per packet. */
 #define AUDIO_SAMPLE_RATE   8000
 #define AUDIO_SAMPLES_PER_PACKET (CONFIG_AUDIO_DURATION * AUDIO_SAMPLE_RATE / 1000)
-#define AUDIO_READ_BYTES    (AUDIO_SAMPLES_PER_PACKET * 2)
 
 /* G.711 is defined at 8 kHz, and libpeer stamps PCMA timestamps at 8 kHz
  * unconditionally (rtp.c: CONFIG_AUDIO_DURATION * 8000 / 1000 per packet).
@@ -219,20 +216,46 @@ extern "C" {
 #endif
 
 /*
- * Downlink jitter buffer, in milliseconds of A-law -- one byte per sample, so
- * the byte size is just this times 8.
- *
- * This is the whole latency budget the far end's talk-back gets: the peer task
- * fills it at whatever rate the network delivers and task_speaker drains it at
- * exactly 8 kHz, so however full it sits is how far behind real time the voice
- * comes out. Too small and normal network jitter clips words; too large and a
- * burst parks half a second of backlog that never drains, because nothing here
- * resamples. 160 ms is eight of Chrome's 20 ms PCMA packets.
- *
- * Overflow is reported once a second by task_speaker rather than being silent.
+ * The audio task handles one block of each direction at a time, a fraction of a packet. The
+ * I2S driver's DMA buffers are of the same size: with any other, blocks come in fits and
+ * starts, and after a pause playback resumes in the middle of a buffer that has gone out
+ * already. Six of them ride out 50 ms without the task; how many are filled ahead of the
+ * loudspeaker is delay, so only as many as it takes to be in time.
  */
-#define AUDIO_SPK_JITTER_MS    160
-#define AUDIO_SPK_JITTER_BYTES (AUDIO_SPK_JITTER_MS * AUDIO_SAMPLE_RATE / 1000)
+#define AUDIO_BLOCK_MS      10
+#define AUDIO_BLOCK_SAMPLES (AUDIO_BLOCK_MS * AUDIO_SAMPLE_RATE / 1000)
+#define AUDIO_DMA_BLOCKS    6
+#define AUDIO_LEAD_BLOCKS   2
+
+/*
+ * The voice from the far end. It starts out START_MS behind the network and settles where
+ * the latest packet of each WINDOW_MS is still MARGIN_MS early; see playout.h. A gap is
+ * covered by repeating the voice's last cycle, fading out over COVER_MS, and the voice
+ * takes over again in BLEND_MS. Where it stays below QUIET, any sample can go unnoticed.
+ */
+#define AUDIO_PLAYOUT_START_MS   40
+#define AUDIO_PLAYOUT_MARGIN_MS  10
+#define AUDIO_PLAYOUT_WINDOW_MS  2000
+#define AUDIO_PLAYOUT_GIVE_UP_MS 1000
+#define AUDIO_PLAYOUT_COVER_MS   60
+#define AUDIO_PLAYOUT_BLEND_MS   5
+#define AUDIO_PLAYOUT_QUIET      300
+
+/*
+ * The microphone's clean-up, one packet at a time. The filter covers 140 ms of echo, a
+ * living room; in simulated rooms 120 ms already let some through now and then. What it
+ * leaves is pushed down by up to SUPPRESS_DB. The gain control aims for voices around -20
+ * dBFS (LEVEL, on a scale of its own) and rises by RISE_DB per second at most: slower, and
+ * the first words after a start are faint. Playback below SILENCE leaves no echo to speak of.
+ */
+#define AUDIO_ECHO_TAIL_PACKETS  7
+#define AUDIO_ECHO_SUPPRESS_DB   (-50)
+#define AUDIO_AGC_LEVEL          11000
+#define AUDIO_AGC_RISE_DB        40
+#define AUDIO_SILENCE            32
+
+/* Packets that may wait for the clean-up while the peer task sends a large frame. */
+#define AUDIO_VOICE_QUEUE_LEN    4
 
 /* Power-on chime. Amplitude is a third of full scale: the tone is a pure sine,
  * which at full scale is far louder than the speech that follows it at the same
@@ -288,15 +311,14 @@ extern "C" {
 
 /* ------------------------------------------------------------ scheduling ---- */
 
-/* Where the stacks of the speaker and stats tasks live. They are idle most of the
- * time, and internal RAM is better spent on DMA and the detector. Such a task must
- * not write to flash (NVS included): the cache, and its stack with it, is off
- * meanwhile. The signaling task is idle too, but it does TLS, and that has not been
- * tried from a PSRAM stack. */
+/* Where the stacks of the audio and stats tasks live: internal RAM is better spent on DMA
+ * and the detector. Such a task must not write to flash (NVS included): the cache, and its
+ * stack with it, is off meanwhile. The signaling task would do as well, but it does TLS,
+ * and that has not been tried from a PSRAM stack. */
 #define COLD_STACK_CAPS         MALLOC_CAP_SPIRAM
 
-#define TASK_AUDIO_STACK_SIZE   4096
-#define TASK_SPEAKER_STACK_SIZE 3072
+#define TASK_AUDIO_STACK_SIZE   5120
+#define TASK_VOICE_STACK_SIZE   5120
 #define TASK_VIDEO_STACK_SIZE   4096
 #define TASK_WEBRTC_STACK_SIZE  5120    /* 2.8 KB used, checking the WHIP server's certificate */
 #define TASK_CAPTURE_STACK_SIZE 4096
@@ -319,28 +341,25 @@ extern "C" {
  * late RTP burst shows up at the far end as jitter. It outranks the signaling loop,
  * which only polls MQTT every 10 ms and has no deadline at all.
  *
- * Audio has a real deadline -- esp_codec_dev_read() every 20 ms or the I2S RX ring
- * overruns -- so on paper it belongs higher. It stays here because no dropout has
- * ever been observed, and because task_audio.cpp discards webrtc_send_audio()'s
- * return value, so a dropout would be silent anyway. Fix the reporting before
- * raising the priority, otherwise there is no way to tell whether it did anything.
- *
- * The detector is alone on core 1, so its number matters only to unpinned system
- * tasks (lwIP, esp_hosted), which should win.
+ * Recording and playing has the only hard deadline, every 10 ms, and shares core 1 with the
+ * detector, which has none. The unpinned system tasks (lwIP, esp_hosted) should win over
+ * both. The microphone's clean-up takes 3 ms per packet but may wait for several packets, so
+ * it comes after the peer task, on whose time its result goes out anyway.
  */
-#define TASK_PRIO_AUDIO         5
-#define TASK_PRIO_SPEAKER       5   /* same class as the mic: one I2S deadline each */
 #define TASK_PRIO_PEER          6   /* peer loop */
 #define TASK_PRIO_VIDEO_CAP     7
 #define TASK_PRIO_VIDEO_ENC     7
 #define TASK_PRIO_VIDEO_INIT    4   /* lowered to TASK_PRIO_STATS once set up */
+#define TASK_PRIO_AUDIO         5   /* core 1 */
+#define TASK_PRIO_VOICE         5
 #define TASK_PRIO_DETECT        4   /* core 1 */
 #define TASK_PRIO_WEBRTC        3   /* signaling loop */
 #define TASK_PRIO_STATS         1
 
 /*
- * Core 0 runs the whole media path plus the network; core 1 runs only the
- * detector, including the work of making its images.
+ * Core 0 runs the video path, the network and the microphone's clean-up; core 1 runs the
+ * detector, including the work of making its images, and the few instructions it takes to
+ * keep the codec fed.
  *
  * Core 0 has room for it, because the expensive stages are hardware: with a 2 Mbps
  * stream going out it is still more than half idle. Even so, attaching a browser over
@@ -353,8 +372,8 @@ extern "C" {
  * per-stage timings in the 1 Hz stats line comparable between runs.
  */
 #define TASK_CORE_VIDEO         0   /* capture, OSD, encode */
-#define TASK_CORE_AUDIO         0
-#define TASK_CORE_SPEAKER       0
+#define TASK_CORE_AUDIO         1
+#define TASK_CORE_VOICE         0
 #define TASK_CORE_WEBRTC        0   /* signaling only: prio 3, polls MQTT at 10 ms */
 #define TASK_CORE_PEER          0   /* peer loop */
 #define TASK_CORE_DETECT        1

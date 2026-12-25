@@ -17,7 +17,8 @@ A single-binary ESP-IDF application on an ESP32-P4 that:
 2. paces it to 25 fps and runs an ESP-DL pedestrian detector on the frames that drops,
 3. burns the detection boxes into the full-resolution frame (OSD),
 4. encodes the result with the hardware H.264 encoder,
-5. captures mono 8 kHz audio from an ES8311 codec and encodes it as G.711-A,
+5. captures mono 8 kHz audio from an ES8311 codec, takes out noise and the loudspeaker's
+   echo, and encodes it as G.711-A,
 6. sends both over WebRTC (libpeer: ICE / DTLS-SRTP / RTP), in one of two ways chosen in
    the configuration: published to a WHIP server for as long as the board runs, or to a
    browser that connects through MQTT signaling,
@@ -40,8 +41,8 @@ graph LR
         CSI["MIPI-CSI RX"]
         ISP["ISP<br/>RAW10 -> YUV420"]
         H264["H.264 encoder<br/>(hardware)"]
-        CPU0["CPU core 0<br/>capture / encode / net / audio"]
-        CPU1["CPU core 1<br/>sampling + ESP-DL inference"]
+        CPU0["CPU core 0<br/>capture / encode / net / voice clean-up"]
+        CPU1["CPU core 1<br/>sampling + ESP-DL inference, codec I/O"]
         I2S["I2S0"]
         I2C["I2C0 (shared)"]
         EMAC["EMAC<br/>RMII"]
@@ -101,8 +102,7 @@ graph TD
     subgraph TASK["task/ - everything that owns a FreeRTOS task"]
         TV["task_video.cpp<br/>capture, pacing, OSD, encode, 1 Hz stats"]
         TD["task_detect.cpp<br/>inference loop, box store"]
-        TA["task_audio.cpp<br/>microphone -> G.711-A"]
-        TS["task_speaker.cpp<br/>jitter buffer -> speaker"]
+        TA["task_audio.cpp<br/>codec in, codec out, G.711-A"]
         TW["task_webrtc.cpp<br/>PeerConnection + signaling"]
     end
 
@@ -112,6 +112,8 @@ graph TD
         OSD["osd.c<br/>YUV420 box rasteriser + dirty rows"]
         YS["yuv_sample.c<br/>YUV420 -> small RGB565"]
         G7["g711.c<br/>A-law both ways"]
+        PO["playout.c<br/>far end's voice: order, gaps, delay"]
+        VC["voice.c<br/>microphone: echo, noise, level"]
     end
 
     subgraph HAL["hal/ - thin wrappers, no policy"]
@@ -127,6 +129,7 @@ graph TD
 
     subgraph EXT["Components"]
         PD["components/pedestrian_detect<br/>Pico s8 v1 wrapper"]
+        SPX["components/speexdsp<br/>echo, noise, level"]
         ESPVIDEO["esp_video - V4L2 devices"]
         ESPDL["esp-dl - quantised NN runtime"]
         CODECDEV["esp_codec_dev"]
@@ -137,9 +140,10 @@ graph TD
     MAIN --> HNET & HVI & HAUD & TV & TA & TS & TW
     TV --> HVC & HENC & DET & OSD & YS & WAPI
     TD --> DET & PD
-    TA --> HAUD & WAPI & G7
-    TS --> HAUD & G7
-    TW --> WAPI & TS & LIBPEER
+    TA --> HAUD & WAPI & G7 & PO & VC
+    TW --> WAPI & PO & LIBPEER
+    PO --> G7
+    VC --> SPX
     TD -. "implements" .-> DET
     OSD --> DET
     PD --> ESPDL
@@ -163,7 +167,7 @@ through `detector_iface_t`.
 | **hal/** | |
 | [hal_video_capture.c](main/hal/hal_video_capture.c) | V4L2 MIPI-CSI: format, buffer mapping, acquire/release, and publishing CPU edits to DMA readers |
 | [hal_h264_encoder.c](main/hal/hal_h264_encoder.c) | V4L2 m2m: rate control, encode one frame |
-| [hal_audio.c](main/hal/hal_audio.c) | I2S std-mode channels, ES8311 codec, volume / mic gain |
+| [hal_audio.c](main/hal/hal_audio.c) | I2S std-mode channels, ES8311 codec, volume / mic gain. The codec returns what it plays on the right channel |
 | [hal_netif.c](main/hal/hal_netif.c) | Ethernet, Wi-Fi or both behind one call that blocks until DHCP; says which of them is in use |
 | [hal_video_init.c](main/hal/hal_video_init.c) | `esp_video_init()` with SCCB pins; creates the shared I2C bus |
 | **core/** | |
@@ -172,23 +176,27 @@ through `detector_iface_t`.
 | [osd.c](main/core/osd.c) | Corner-mark rasteriser for packed `O_UYY_E_VYY`; reports the rows it dirtied, and knows nothing about cache |
 | [yuv_sample.c](main/core/yuv_sample.c) | Reduces a packed YUV420 frame to a small RGB565 image on the CPU |
 | [g711.c](main/core/g711.c) | G.711 A-law encode and decode |
+| [playout.c](main/core/playout.c) | The far end's voice between network and loudspeaker: order, gaps, and how far behind to play |
+| [voice.c](main/core/voice.c) | The microphone's clean-up: echo canceller, noise suppressor, automatic level |
 | [whip.c](main/core/whip.c) | WHIP: trade the SDP offer for an answer over HTTPS, and end the session |
 | [libpeer_config.h](main/core/libpeer_config.h) | libpeer's ring sizes and audio packet length; force-included into that component |
 | **task/** | |
 | [task_video.cpp](main/task/task_video.cpp) | Capture + pacing, OSD, encode, send, who gets which frame, 1 Hz stats |
 | [task_detect.cpp](main/task/task_detect.cpp) | Inference on core 1, box store; implements `detector_pedestrian` |
-| [task_audio.cpp](main/task/task_audio.cpp) | 20 ms PCM reads -> G.711-A -> send |
-| [task_speaker.cpp](main/task/task_speaker.cpp) | Power-on tone, then downlink audio out of the jitter buffer |
+| [task_audio.cpp](main/task/task_audio.cpp) | Both directions of the audio, in step with the codec, and the power-on tone |
 | [task_webrtc.cpp](main/task/task_webrtc.cpp) | PeerConnection lifecycle, ICE callbacks, peer loop, and signaling: publish to WHIP for ever, or wait for browsers |
 | [components/pedestrian_detect](components/pedestrian_detect) | `PedestrianDetect`: Pico s8 v1 model, preprocessor, `PicoPostprocessor` |
 | [components/imx219](components/imx219) | Driver and image tuning for the Raspberry Pi Camera V2; see [section 5.3](#53-the-camera) |
+| [components/speexdsp](components/speexdsp) | The parts of SpeexDSP that `voice.c` uses, with one change; see [section 9](#9-dependencies-and-local-patches) |
 
 ---
 
 ## 4. Task model
 
-Every task except the detector is pinned to **core 0**. Core 1 runs only the detector,
-which is what keeps a ~100 ms inference from stalling anything else.
+Core 0 has the video, the network and the microphone's clean-up. Core 1 has the detector,
+which is what keeps a ~100 ms inference from stalling anything else, and above it the one
+task that must never be late: `audio`, a few hundred microseconds every 10 ms to keep the
+codec fed.
 
 Capture and encode come first, although their deadline is not the hardest, because of
 what a delay costs. The encode task sleeps through 39 of every 40 ms waiting for the
@@ -201,7 +209,10 @@ runs, the encoder sits idle. Measured with an emulated browser attached:
 | **7 (above)** | **0.06 ms** | **41 ms** | **24-25 fps** |
 
 `peer` is next because it drives ICE, DTLS and the RTP drain; it outranks the signaling
-loop, which only polls MQTT. All of it is declared in [app_config.h](main/app_config.h).
+loop, which only polls MQTT. `voice` comes after it: 3 ms of arithmetic per packet, but the
+packet may wait for several more. Next to the detector the same work left that 11 ms to
+spare of every 200; it has 31 now. All of it is declared in
+[app_config.h](main/app_config.h).
 
 | Task name | Entry point | Core | Prio | Stack | Created by |
 | --- | --- | --- | --- | --- | --- |
@@ -209,8 +220,8 @@ loop, which only polls MQTT. All of it is declared in [app_config.h](main/app_co
 | `video_cap` | `video_capture_task` | 0 | 7 | 4096 | [task_video.cpp](main/task/task_video.cpp) |
 | `video_enc` | `video_encode_task` | 0 | 7 | 4096 | [task_video.cpp](main/task/task_video.cpp) |
 | `peer` | `peer_connection_task` | 0 | 6 | 8192 | [task_webrtc.cpp](main/task/task_webrtc.cpp) |
-| `audio` | `task_audio` | 0 | 5 | 4096 | [app_main.cpp](main/app_main.cpp) |
-| `speaker` | `task_speaker` | 0 | 5 | 3072, PSRAM | [app_main.cpp](main/app_main.cpp) |
+| `audio` | `task_audio` | **1** | 5 | 5120, PSRAM | [app_main.cpp](main/app_main.cpp) |
+| `voice` | `voice_task` | 0 | 5 | 5120, PSRAM | [task_audio.cpp](main/task/task_audio.cpp) |
 | `detect` | `detect_task` | **1** | 4 | 8192 | `detector_pedestrian.start()` |
 | `camera` | `task_video` | 0 | 4 -> 1 | 4096, PSRAM | [app_main.cpp](main/app_main.cpp) |
 | `webrtc` | `task_webrtc` | 0 | 3 | 5120 | [app_main.cpp](main/app_main.cpp) |
@@ -219,9 +230,9 @@ loop, which only polls MQTT. All of it is declared in [app_config.h](main/app_co
 itself to 1: from there it only prints statistics once a second. With Wi-Fi in the build
 esp_hosted adds its own tasks at priority 23, above everything here.
 
-`speaker` and `camera` sleep most of the time and keep their stacks in PSRAM, which leaves
-internal RAM to DMA and to the detector (section 8). Such a task must not write to flash,
-NVS included, because its stack is out of reach while the cache is off.
+`audio`, `voice` and `camera` keep their stacks in PSRAM, which leaves internal RAM to DMA
+and to the detector (section 8). Such a task must not write to flash, NVS included, because
+its stack is out of reach while the cache is off.
 
 ### Task interaction graph
 
@@ -232,8 +243,9 @@ graph LR
     DET -. "det_wants_frame" .-> CAP
     DET -- "get_boxes()" --> CAP
     ENC -- "webrtc_send_video()<br/>video ring" --> PEER["peer"]
-    AUD["audio"] -- "webrtc_send_audio()<br/>audio ring" --> PEER
-    PEER -- "speaker_submit_g711a()<br/>jitter buffer" --> SPK["speaker"]
+    AUD["audio"] -- "s_recordings, len 4<br/>microphone + loudspeaker" --> VOI["voice"]
+    VOI -- "webrtc_send_audio()<br/>audio ring" --> PEER
+    PEER -- "playout_put()<br/>ring by timestamp" --> AUD
     WRTC["webrtc"] -- "peer_signaling_loop()" --> PEER
     PEER -- "webrtc_take_keyframe_request()" --> ENC
     VT["camera (stats)"] -. "reads counters" .-> ENC
@@ -244,8 +256,8 @@ graph LR
 | Symbol | Written by | Read by | Protection |
 | --- | --- | --- | --- |
 | `s_pc`, `s_state` | `task_webrtc.cpp` | private; reached only through `webrtc_*()` | none needed: set before the senders start, state is one word |
-| video and audio rings | `video_enc`; `audio` | `peer` | lock-free, one producer and one consumer each, with barriers in libpeer's `buffer.c` |
-| speaker jitter buffer | `peer` | `speaker` | FreeRTOS StreamBuffer, one producer and one consumer |
+| video and audio rings | `video_enc`; `voice` | `peer` | lock-free, one producer and one consumer each, with barriers in libpeer's `buffer.c` |
+| playout ring | `peer` | `audio` | mutex in `playout.c`, held for microseconds |
 | `det_wants_frame` | `detect` raises, `video_cap` clears | `video_cap` | `volatile`; the two sides strictly alternate |
 | `s_boxes` / `s_box_count` | `detect` | `video_cap` via `get_boxes()` | `s_box_mutex` |
 | `s_keyframe_requested` | libpeer callback | `video_enc` | `volatile bool`, read-and-clear |
@@ -323,10 +335,10 @@ sequenceDiagram
 
     M->>AA: hal_audio_init()
     AA->>AA: i2c_master_get_bus_handle(I2C0) - joins the bus esp_video created
-    AA->>AA: i2s_new_channel + init_std_mode(16-bit mono @8k) + enable tx/rx
+    AA->>AA: i2s_new_channel(6 x 10 ms) + init_std_mode(16-bit stereo @8k) + enable tx/rx
     AA->>AA: es8311_codec_new + esp_codec_dev_open + volume + mic gain
     alt init OK
-        M->>T: create "speaker", then "audio" (prio 5, core 0)
+        M->>T: create "audio" (prio 5, core 1), which creates "voice" (prio 5, core 0)
     else init failed
         M->>M: log "running without audio", continue
     end
@@ -494,7 +506,7 @@ sequenceDiagram
     participant BR as Browser peer
     participant PT as peer task
     participant VE as video_enc
-    participant AU as audio
+    participant AU as voice
 
     WT->>WT: build PeerConfiguration<br/>ice_servers[0]=CONFIG_STUN_URL, [1]=TURN (if CONFIG_TURN)<br/>audio_codec=CODEC_PCMA, video_codec=CODEC_H264, datachannel=BINARY
     WT->>LP: peer_init()
@@ -542,7 +554,7 @@ sequenceDiagram
 
     loop when the browser talks
         BR->>LP: RTP/SRTP PCMA
-        LP-->>PT: on_audio_track() -> speaker_submit_g711a()
+        LP-->>PT: on_audio_track() -> playout_put()
     end
 
     BR-->>LP: PLI / FIR
@@ -642,7 +654,7 @@ is git-ignored, so the values below are the board's, not necessarily yours.
 | IPC Audio | `APP_AUDIO_I2C_NUM` / `I2S_NUM` | 0 / 0 |
 | | `APP_AUDIO_I2S_MCK/BCK/WS/DO/DI_IO`, `PA_IO` | 13 / 12 / 10 / 9 / 11, 53 |
 | | `APP_AUDIO_SAMPLE_RATE` / `MCLK_MULTIPLE` | 8000 / 384 |
-| | `APP_AUDIO_VOLUME` / `MIC_GAIN_DB` / `WELCOME_TONE` | 100 / `"200.0"` / `y` |
+| | `APP_AUDIO_VOLUME` / `MIC_GAIN` / `WELCOME_TONE` | 100 / 18 / `y` |
 | models: pedestrian_detect | `PEDESTRIAN_DETECT_PICO_S8_V1`, model location | `y`, flash rodata |
 
 IDF options that performance depends on are set in
@@ -677,8 +689,10 @@ Everything that is **not** a Kconfig option lives in one file,
 | `DET_WIDTH` / `DET_HEIGHT` / `DET_MAX_BOX` | 240 / 270 / 5 | 1/8 and 1/4 of the frame, exact and even |
 | `DET_MAX_WAIT_MS` | 500 | the detector's guarantee when pacing leaves no spare frames |
 | `OSD_Y/U/V`, `OSD_THICKNESS`, `OSD_CORNER_LEN` | 76/84/255, 4 px, 48 px | red corner marks |
-| `AUDIO_READ_BYTES` | 320 | derived from `CONFIG_AUDIO_DURATION` |
-| `AUDIO_SPK_JITTER_MS` | 160 | downlink latency budget |
+| `AUDIO_BLOCK_MS` / `AUDIO_DMA_BLOCKS` / `AUDIO_LEAD_BLOCKS` | 10 / 6 / 2 | one turn of the audio task; the I2S ring; how much of it is filled ahead of the loudspeaker |
+| `AUDIO_PLAYOUT_START_MS` / `MARGIN_MS` / `WINDOW_MS` | 40 / 10 / 2000 | how far behind the network the far end's voice is played |
+| `AUDIO_ECHO_TAIL_PACKETS` / `SUPPRESS_DB` | 7 / -50 | 140 ms of echo; how far the rest is pushed down |
+| `AUDIO_AGC_LEVEL` / `RISE_DB` | 11000 / 40 | voices end up around -20 dBFS |
 | `WEBRTC_PEER_ICE_LOOP_MS` / `WEBRTC_PEER_LOOP_MS` | 1 / 5 | libpeer times ICE by loop count, so the first must stay 1 |
 
 A second, smaller file holds libpeer's own settings,
@@ -688,7 +702,7 @@ component so these win:
 
 | Constant | Value | Purpose |
 | --- | --- | --- |
-| `CONFIG_AUDIO_DURATION` | 20 ms | RTP audio timestamp step; also `AUDIO_READ_BYTES` |
+| `CONFIG_AUDIO_DURATION` | 20 ms | RTP audio timestamp step; also `AUDIO_SAMPLES_PER_PACKET` |
 | `CONFIG_VIDEO_BUFFER_SIZE` | 300 KB | outgoing ring, must hold the largest IDR |
 | `CONFIG_AUDIO_BUFFER_SIZE` | 4200 B | outgoing ring, 25 packets = 500 ms |
 | `CONFIG_DATA_BUFFER_SIZE` | 1 KB | outgoing datachannel ring (the app never sends) |
@@ -722,6 +736,7 @@ links the packed `.espdl` model into the binary.
 | 1x detector input image | PSRAM | 127 KB | 240x270x2 RGB565 |
 | ESP-DL model | PSRAM, with ~35 KB of small internal allocations | | |
 | libpeer PeerConnection + rings | PSRAM | 25 KB + 305 KB | see section 9 |
+| echo canceller, noise suppressor | PSRAM | 94 KB | none of it internal, see `components/speexdsp/config.h` |
 | mbedTLS heap | `CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC=y` | PSRAM | keeps DTLS off internal RAM |
 | esp_hosted mempools (Wi-Fi) | internal, DMA | 56 KB | 87 KB at the default queue length of 20 |
 | Ethernet driver | internal, DMA | 16 KB | 10 + 6 buffers of 512 B, descriptors, a task |
@@ -754,13 +769,19 @@ manager's update check fails every such configure with `Missing required kconfig
 after retry`. The root [CMakeLists.txt](CMakeLists.txt) turns that check off with
 `IDF_COMPONENT_CHECK_NEW_VERSION=0`.
 
+[components/speexdsp](components/speexdsp) is a copy of the few files of SpeexDSP 1.2.1 that
+cancel echo and suppress noise. It is in the tree because the component registry has none, and
+because one function is written anew; its [README](components/speexdsp/README.md) says what and
+why.
+
 `managed_components/` is git-ignored and re-fetched by the component manager, so local
 fixes live as patch files applied by `./patches/apply.sh` (idempotent):
 
 - **`patches/sepfy__libpeer.patch`** — the substantive one:
   - `rtp.c` / `rtp.h`: video timestamps come from the clock instead of a fixed step per
     frame, so dropped frames cannot slow the receiver's timeline. Video goes out as payload
-    type 102, the one the offer describes correctly; SRS accepts no other.
+    type 102, the one the offer describes correctly; SRS accepts no other. The header of an
+    incoming packet is read in full, and its timestamp handed on.
   - `buffer.c`: rings live in PSRAM and are safe lock-free between one producer and one
     consumer. Entries stay aligned after a wrap: they used not to, and about once an hour
     of streaming a size word was written across the end of the ring, into the heap.
@@ -770,7 +791,9 @@ fixes live as patch files applied by `./patches/apply.sh` (idempotent):
     Resends video packets on NACK, out of a history of 512 (675 KB of PSRAM). Sends a lost
     handshake packet again after a second; it used to go out only once, so that a single loss
     cost the whole session. Gives up a peer that leaves in the middle of the handshake after
-    10 s; it used to block the board for good.
+    10 s; it used to block the board for good. Drops packets that cannot be decrypted, such as
+    duplicates; they used to go to the loudspeaker still encrypted, as bursts of noise. Takes
+    in up to 16 packets per pass, because after a hole in the network they come all at once.
   - `rtcp.c`: sender reports, which tie the audio and video timelines together.
   - `agent.c`: waits a real second for each STUN reply and ignores replies of the wrong
     kind. Gathering uses one socket for every server, and taking the STUN server's answer
@@ -805,4 +828,6 @@ CMake 4.x accepts the libpeer/srtp/usrsctp component files, and sets `MINIMAL_BU
 | 4 | **`I_PERIOD` doubles as the assumed frame rate** (`.gop = gop, .fps = gop`), so it also sets how the rate controller divides the bitrate across a second. `H264_TARGET_FPS` should stay near the rate the pipeline really sustains. | esp_video's `esp_video_h264_device.c` |
 | 5 | Stack sizes are uniform rather than measured. Add `uxTaskGetStackHighWaterMark()` to the stats line while tuning, then size them in `app_config.h`. | [app_config.h](main/app_config.h) |
 | 6 | Stats counters are updated from `video_cap`/`video_enc` and reset from `camera` without synchronisation. Harmless for diagnostics; the numbers can be off by one. | [task_video.cpp](main/task/task_video.cpp) |
-| 7 | **Nothing restarts a stalled camera.** If the ISP ever stops (see [section 5.3](#53-the-camera)), `video_cap` logs `no frame from the camera` every second and the picture stays frozen until a reboot. Not seen since the ISP runs at 160 MHz. | [task_video.cpp](main/task/task_video.cpp) |
+| 7 | **Two-way audio has not been heard through a loudspeaker.** None was connected to the board at hand. The echo it was tested with was made in software from what the codec really played, reflections included; a real loudspeaker adds its own distortion. See [DATAFLOW.md section 5](DATAFLOW.md#5-audio-path). | [voice.c](main/core/voice.c) |
+| 8 | **While the far end talks the stream drops to 24 fps.** The encoder has 0.5 ms to spare per frame, and the echo canceller's share of the PSRAM bandwidth costs it 0.7. | [voice.c](main/core/voice.c) |
+| 9 | **Nothing restarts a stalled camera.** If the ISP ever stops (see [section 5.3](#53-the-camera)), `video_cap` logs `no frame from the camera` every second and the picture stays frozen until a reboot. Not seen since the ISP runs at 160 MHz. | [task_video.cpp](main/task/task_video.cpp) |

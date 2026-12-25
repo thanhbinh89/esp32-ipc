@@ -11,7 +11,7 @@
 
 #include "app_config.h"
 #include "hal_netif.h"
-#include "task_speaker.h"
+#include "playout.h"
 #include "webrtc_api.h"
 #include "whip.h"
 
@@ -46,17 +46,9 @@ static void on_dc_close(void *user_data) {
     s_datachannel_open = false;
 }
 
-/*
- * Downlink audio: one RTP payload the remote sent us, already decrypted and
- * stripped of its RTP header by libpeer's rtp_decode_generic().
- *
- * Runs on the peer task, so it only queues -- decoding A-law and feeding the
- * DAC happens in task_speaker. Drops are counted there; nothing is logged here,
- * because at 50 packets a second a log on this path would cost more than the
- * audio does.
- */
+/* Downlink audio: the payload of one RTP packet, for the audio task to play. */
 static void on_audio_track(uint8_t *data, size_t size, void *user_data) {
-    speaker_submit_g711a(data, size);
+    playout_put(data, size, peer_connection_get_audio_timestamp(s_pc));
 }
 
 static void on_request_keyframe(void *user_data) {

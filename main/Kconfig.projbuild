@@ -279,18 +279,18 @@ menu "IPC Audio"
             halves of what comes out of the speaker: the WebRTC downlink from the
             browser, and the power-on tone below.
 
-    config APP_AUDIO_MIC_GAIN_DB
-        string "Microphone gain (dB)"
-        default "30.0"
+    config APP_AUDIO_MIC_GAIN
+        int "Microphone gain in the codec (dB)"
+        range 0 42
+        default 18
         help
-            Gain applied to the ES8311 ADC ahead of the WebRTC uplink. A string
-            rather than an int because the codec takes a float; hal_audio.c
-            parses it with strtof().
+            Gain of the ES8311's ADC, in steps of 6 dB, ahead of the echo canceller.
 
-            Raise it if the far end hears the room too faintly, but note that it
-            amplifies the speaker's own output back into the microphone as well
-            -- there is no echo canceller in this path, so a device with the
-            speaker and microphone close together will howl before it gets loud.
+            This does not set how loud the far end hears the room: an automatic gain
+            control after the canceller does that. It only has to be low enough for the
+            loudspeaker not to overdrive the microphone, because an echo that clips
+            cannot be cancelled. Above 24 dB the ADC's own noise already fills several
+            of its steps, so more gain adds nothing but clipping.
 
     config APP_AUDIO_WELCOME_TONE
         bool "Play a tone at power-on"

@@ -7,6 +7,8 @@
 #include "esp_log.h"
 #include "esp_codec_dev_defaults.h"
 
+#include "app_config.h"
+
 #define APP_AUDIO_I2C_NUM         CONFIG_APP_AUDIO_I2C_NUM
 #define APP_AUDIO_I2S_NUM         CONFIG_APP_AUDIO_I2S_NUM
 #define APP_AUDIO_I2C_SCL_IO      CONFIG_APP_AUDIO_I2C_SCL_IO
@@ -20,7 +22,7 @@
 #define APP_AUDIO_SAMPLE_RATE     CONFIG_APP_AUDIO_SAMPLE_RATE
 #define APP_AUDIO_MCLK_MULTIPLE   CONFIG_APP_AUDIO_MCLK_MULTIPLE
 #define APP_AUDIO_VOLUME          CONFIG_APP_AUDIO_VOLUME
-#define APP_AUDIO_MIC_GAIN_DB     CONFIG_APP_AUDIO_MIC_GAIN_DB
+#define APP_AUDIO_MIC_GAIN        CONFIG_APP_AUDIO_MIC_GAIN
 
 static const char *TAG = "hal_audio";
 
@@ -36,11 +38,13 @@ static esp_err_t audio_i2s_init(void) {
 
     i2s_chan_config_t chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(APP_AUDIO_I2S_NUM, I2S_ROLE_MASTER);
     chan_cfg.auto_clear = true;
+    chan_cfg.dma_desc_num = AUDIO_DMA_BLOCKS;
+    chan_cfg.dma_frame_num = AUDIO_BLOCK_SAMPLES;
     ESP_RETURN_ON_ERROR(i2s_new_channel(&chan_cfg, &s_tx_handle, &s_rx_handle), TAG, "new i2s channel failed");
 
     i2s_std_config_t std_cfg = {
         .clk_cfg = I2S_STD_CLK_DEFAULT_CONFIG(APP_AUDIO_SAMPLE_RATE),
-        .slot_cfg = I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_MONO),
+        .slot_cfg = I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_STEREO),
         .gpio_cfg = {
             .mclk = APP_AUDIO_I2S_MCK_IO,
             .bclk = APP_AUDIO_I2S_BCK_IO,
@@ -108,7 +112,7 @@ esp_err_t hal_audio_init(void) {
         .invert_mclk = false,
         .invert_sclk = false,
         .hw_gain = gain,
-        .no_dac_ref = false,
+        .no_dac_ref = false,    /* right channel: what the DAC plays, for the echo canceller */
         .mclk_div = APP_AUDIO_MCLK_MULTIPLE,
     };
     const audio_codec_if_t *es8311_dev = es8311_codec_new(&es8311_cfg);
@@ -124,15 +128,14 @@ esp_err_t hal_audio_init(void) {
 
     esp_codec_dev_sample_info_t sample_info = {
         .bits_per_sample = 16,
-        .channel = 1,
+        .channel = 2,
         .channel_mask = 0,
         .sample_rate = APP_AUDIO_SAMPLE_RATE,
         .mclk_multiple = APP_AUDIO_MCLK_MULTIPLE,
     };
     ESP_RETURN_ON_FALSE(esp_codec_dev_open(s_codec, &sample_info) == ESP_CODEC_DEV_OK, ESP_FAIL, TAG, "open codec failed");
     ESP_RETURN_ON_FALSE(esp_codec_dev_set_out_vol(s_codec, APP_AUDIO_VOLUME) == ESP_CODEC_DEV_OK, ESP_FAIL, TAG, "set volume failed");
-    float mic_gain = strtof(APP_AUDIO_MIC_GAIN_DB, NULL);
-    ESP_RETURN_ON_FALSE(esp_codec_dev_set_in_gain(s_codec, mic_gain) == ESP_CODEC_DEV_OK, ESP_FAIL, TAG, "set mic gain failed");
+    ESP_RETURN_ON_FALSE(esp_codec_dev_set_in_gain(s_codec, APP_AUDIO_MIC_GAIN) == ESP_CODEC_DEV_OK, ESP_FAIL, TAG, "set mic gain failed");
 
     ESP_LOGI(TAG, "ES8311 ready: i2c=%d scl=%d sda=%d i2s=%d sample_rate=%d", APP_AUDIO_I2C_NUM,
              APP_AUDIO_I2C_SCL_IO, APP_AUDIO_I2C_SDA_IO, APP_AUDIO_I2S_NUM, APP_AUDIO_SAMPLE_RATE);

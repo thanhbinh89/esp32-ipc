@@ -2,7 +2,7 @@
 
 ESP32-P4 IP camera firmware: streams 1080p H.264 at 25 fps and G.711-A audio over WebRTC,
 continuously to a WHIP server or on demand to a browser, and detects pedestrians on-device
-while it does. A browser connected directly can also talk back.
+while it does. A browser connected directly can also talk back, without hearing its own echo.
 
 Built on ESP-IDF v5.5.4 and [libpeer](https://github.com/sepfy/libpeer)
 (`sepfy/libpeer`) for the WebRTC stack.
@@ -35,7 +35,10 @@ camera (MIPI-CSI) --> ISP (YUV420) --> pacing, 30 -> 25 fps
   1080p goes on this chip with detection running.
 - **Detect** — the ESP-DL Pico s8 v1 model runs on core 1, five times a second, on the
   frames that pacing throws away, so it takes none from the stream.
-- **Audio** — ES8311 over I2S, 16-bit mono 8 kHz, G.711-A (both ways with a browser).
+- **Audio** — ES8311 over I2S, 8 kHz, G.711-A, both ways with a browser. The microphone's
+  signal is freed from the loudspeaker's echo and from noise, and brought to an even level.
+  The far end's voice is played 60 ms behind the network, or as much later as its jitter
+  requires.
 - **Transport** — WebRTC via libpeer, DTLS-SRTP. Either published to a WHIP server, with
   reconnects and resending of lost packets, or MQTT signaling and STUN/TURN ICE to a browser.
 - **Network** — Ethernet while a cable is in, Wi-Fi otherwise, switched while streaming.
@@ -54,15 +57,16 @@ carry the stream. See [DATAFLOW.md section 7](DATAFLOW.md#7-rates-and-timing-bud
 
 ## Tasks
 
-Everything runs on core 0 except the detector, which owns core 1.
+Core 0 has the video, the network and the microphone's clean-up; core 1 has the detector, and
+the task that keeps the codec fed.
 
 | Task | Core | Prio | Role |
 | --- | --- | --- | --- |
 | `video_cap` | 0 | 7 | V4L2 dequeue, pacing, OSD, decides who gets each frame |
 | `video_enc` | 0 | 7 | H.264 encode, copy into the send ring |
 | `peer` | 0 | 6 | `peer_connection_loop` (ICE / DTLS / RTP) |
-| `audio` | 0 | 5 | microphone -> G.711-A -> send |
-| `speaker` | 0 | 5 | jitter buffer -> speaker |
+| `audio` | 1 | 5 | codec in, codec out, every 10 ms |
+| `voice` | 0 | 5 | microphone clean-up -> G.711-A -> send |
 | `detect` | 1 | 4 | sample a frame, run the model, store the boxes |
 | `camera` | 0 | 4→1 | device setup, then the 1 Hz stats line |
 | `webrtc` | 0 | 3 | publish to WHIP and reconnect, or `peer_signaling_loop` (MQTT) |
@@ -79,7 +83,7 @@ main/
   app_main.cpp     boot only: network up, video + audio init, spawn tasks
   app_config.h     every tunable: resolutions, rate control, stacks, priorities
   hal/             thin wrappers over IDF drivers — no app policy
-  core/            app services: webrtc_api, detector interface, osd, yuv_sample, g711
+  core/            app services: webrtc_api, detector interface, osd, yuv_sample, playout, voice, g711
   task/            everything that owns a FreeRTOS task
 ```
 
@@ -205,7 +209,9 @@ WHIP_URL='https://...' node whep.js 60   # what the WHIP server passes on
 `managed_components/` is **git-ignored** and re-downloaded by the IDF component manager,
 so edits made there do not survive a fresh clone or a re-fetch. The fixes this project
 depends on live in [patches/](patches/) and are applied by `./patches/apply.sh`, which is
-idempotent. If a patch fails to apply, the registry version has probably changed.
+idempotent. If a patch fails to apply, either the registry version has changed, or the
+component still carries an older version of the patch: delete its folder in
+`managed_components/`, run `idf.py reconfigure`, and apply again.
 
 What they do is described in
 [ARCHITECTURE.md section 9](ARCHITECTURE.md#9-dependencies-and-local-patches).
