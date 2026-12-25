@@ -2,10 +2,23 @@ menu "IPC Internet"
 
     choice APP_NETIF
         prompt "Network interface"
-        default APP_NETIF_ETH
+        default APP_NETIF_AUTO
         help
-            Connectivity for the WebRTC stream: wired Ethernet, or Wi-Fi via the
-            esp_wifi_remote / esp_hosted co-processor (e.g. ESP32-C6 over SDIO).
+            Connectivity for the WebRTC stream: wired Ethernet, Wi-Fi via the
+            esp_wifi_remote / esp_hosted co-processor (e.g. ESP32-C6 over SDIO), or
+            whichever of the two is there.
+
+        config APP_NETIF_AUTO
+            bool "Ethernet while a cable is in, Wi-Fi otherwise"
+            select ESP_HOSTED_ENABLED
+            select ESP_NETIF_SET_DNS_PER_DEFAULT_NETIF
+            help
+                Runs both. The stream moves to Ethernet when a cable is plugged in and
+                back to Wi-Fi when it is pulled out. Takes the RAM of both drivers.
+
+                Each network brings its own DNS server, hence the second "select":
+                without it the last lease wins, and names stop resolving after a switch
+                between two networks.
 
         config APP_NETIF_ETH
             bool "Ethernet"
@@ -20,7 +33,7 @@ menu "IPC Internet"
                 before app_main and asserts if the allocation fails.
     endchoice
 
-        if APP_NETIF_ETH
+        if APP_NETIF_ETH || APP_NETIF_AUTO
             config ESP_ETH_PHY_ADDR
                 int "Ethernet PHY Address"
                 default 1
@@ -58,18 +71,32 @@ menu "IPC Internet"
             default "myssid"
             help
                 SSID (network name) for the app to connect to.
-                Ignored unless the network interface above is Wi-Fi.
+                Ignored when the network interface above is Ethernet.
 
         config ESP_WIFI_PASSWORD
             string "WiFi Password"
             default "mypassword"
             help
                 WiFi password (WPA or WPA2) for the app to use.
-                Ignored unless the network interface above is Wi-Fi.
+                Ignored when the network interface above is Ethernet.
 
 endmenu
 
 menu "IPC Wertc"
+
+    config APP_WHIP_URL
+        string "WHIP server URL (empty: browsers connect directly)"
+        default ""
+        help
+            Publish the camera (H.264) and the microphone (G.711 A-law) to this WHIP
+            endpoint for as long as the board runs, for example
+            https://HOST:443/rtc/v1/whip/?app=live&stream=NAME&token=SECRET
+
+            Leave it empty to have browsers connect to the board through the signaling
+            URL below instead. It is one or the other: there is one peer connection.
+
+            The URL usually contains a secret. Keep it in sdkconfig, which git ignores,
+            and out of sdkconfig.defaults, which it does not.
 
     config SIGNALING_URL
         string "Signaling URL"

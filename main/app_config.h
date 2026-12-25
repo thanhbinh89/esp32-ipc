@@ -22,6 +22,16 @@ extern "C" {
  */
 #define DMA_RAM_CAPS        (MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA)
 
+/*
+ * Otherwise malloc() never touches PSRAM, and the detector's small allocations land in
+ * the RAM above. With the Wi-Fi driver in there too, 12 bytes were left and the stream
+ * hung. sdkconfig.defaults sets the option, but an sdkconfig that already exists keeps
+ * its old value.
+ */
+#if CONFIG_APP_ENABLE_AI && !CONFIG_APP_NETIF_ETH && !CONFIG_SPIRAM_USE_MALLOC
+#error "Detection next to Wi-Fi needs CONFIG_SPIRAM_USE_MALLOC=y (ESP PSRAM, SPI RAM access method); see README, Choosing the network"
+#endif
+
 /* ---------------------------------------------------------------- video ---- */
 
 #define CAM_WIDTH           1920
@@ -269,6 +279,21 @@ extern "C" {
 #define WEBRTC_PEER_ICE_LOOP_MS 1
 #define WEBRTC_PEER_LOOP_MS     5
 
+/*
+ * WHIP publishing. SRS answers in 1.1 KB; its session address repeats the query of the
+ * URL, secret included. The connect timeout spans ICE and the DTLS handshake, both of
+ * which retransmit on a bad link. After a reset SRS refuses the stream name ("409
+ * StreamBusy") until it gives up on the old session, 30 s; the longest wait between
+ * attempts adds to that.
+ */
+#define WHIP_ANSWER_MAX         8192
+#define WHIP_RESOURCE_MAX       512
+#define WHIP_CONNECT_TIMEOUT_MS 15000
+#define WHIP_RETRY_MAX_S        10
+
+/* Without a WHIP server: the pause before the next attempt to reach the signaling server. */
+#define SIGNALING_RETRY_MS      5000
+
 /* ------------------------------------------------------------ scheduling ---- */
 
 /* Where the stacks of the speaker and stats tasks live. They are idle most of the
@@ -281,7 +306,7 @@ extern "C" {
 #define TASK_AUDIO_STACK_SIZE   4096
 #define TASK_SPEAKER_STACK_SIZE 3072
 #define TASK_VIDEO_STACK_SIZE   4096
-#define TASK_WEBRTC_STACK_SIZE  4096
+#define TASK_WEBRTC_STACK_SIZE  5120    /* 2.8 KB used, checking the WHIP server's certificate */
 #define TASK_CAPTURE_STACK_SIZE 4096
 #define TASK_ENCODE_STACK_SIZE  4096
 #define TASK_PEER_STACK_SIZE    8192

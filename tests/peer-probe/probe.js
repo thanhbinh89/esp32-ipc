@@ -130,6 +130,9 @@ client.on('message', async (topic, message) => {
 
   log(`offer received, ${msg.result.length} bytes of SDP`);
   await pc.setRemoteDescription({ type: 'offer', sdp: msg.result });
+  /* The camera offers to be the DTLS client. werift would answer that it is the client
+   * too, and both would wait for the other for ever. */
+  for (const transport of pc.dtlsTransports) transport.role = 'server';
   const answer = await pc.createAnswer();
   await pc.setLocalDescription(answer);
 

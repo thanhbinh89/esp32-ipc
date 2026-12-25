@@ -35,7 +35,7 @@ CONFIG_ESP_VIDEO_ENABLE_HW_H264_VIDEO_DEVICE=y
 CONFIG_PARTITION_TABLE_CUSTOM=y
 CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
 
-# Wi-Fi builds only (the component is not linked for Ethernet). esp_hosted takes its
+# Builds with Wi-Fi (Ethernet-only ones do not link the component). esp_hosted takes its
 # DMA buffers from a global constructor, before the scheduler runs, when only ~107 KB
 # of internal RAM exists. At the default queue length of 20 a Wi-Fi build had ~3 KB to
 # spare: adding that much IRAM code or static data boot-looped it with
@@ -57,11 +57,11 @@ CONFIG_SPIRAM_USE_MALLOC=y
 CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=1024
 CONFIG_SPIRAM_MALLOC_RESERVE_INTERNAL=32768
 
-# EMAC DMA buffers, for CONFIG_APP_NETIF_ETH builds. They come out of internal
+# EMAC DMA buffers, for builds with Ethernet. They come out of internal
 # RAM, which is the scarce resource on this board: the esp-dl model needs a
 # ~220 KB contiguous internal block, and with the stock 20 RX / 10 TX x 512 B the
 # largest free block fell to 221184 B and PedestrianDetect died with
 # std::bad_alloc. This stream is ~1.5 Mbps, so half the buffers are ample.
-# Harmless on Wi-Fi builds, where the EMAC driver is not compiled in.
+# Harmless on Wi-Fi-only builds, where the EMAC driver is not compiled in.
 CONFIG_ETH_DMA_RX_BUFFER_NUM=10
 CONFIG_ETH_DMA_TX_BUFFER_NUM=6

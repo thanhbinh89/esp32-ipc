@@ -1,3 +1,20 @@
+--- a/include/peer_connection.h
++++ b/include/peer_connection.h
+@@ -92,6 +92,14 @@ void peer_connection_destroy(PeerConnection* pc);
+ 
+ void peer_connection_close(PeerConnection* pc);
+ 
++/**
++ * @brief Tell a connection that the device now sends over another network
++ *
++ * The remote peer follows as soon as it sees an ICE check from the new address. If it
++ * does not answer any, the connection closes like one whose peer has gone.
++ */
++void peer_connection_network_changed(PeerConnection* pc);
++
+ int peer_connection_loop(PeerConnection* pc);
+ 
+ int peer_connection_create_datachannel(PeerConnection* pc, DecpChannelType channel_type, uint16_t priority, uint32_t reliability_parameter, char* label, char* protocol);
 --- a/src/agent.c
 +++ b/src/agent.c
 @@ -15,7 +15,7 @@
@@ -9,7 +26,7 @@
  
  void agent_clear_candidates(Agent* agent) {
    agent->local_candidates_count = 0;
-@@ -98,15 +98,58 @@
+@@ -98,15 +98,58 @@ static int agent_socket_recv(Agent* agent, Address* addr, uint8_t* buf, int len)
    return ret;
  }
  
@@ -76,7 +93,7 @@
  }
  
  static int agent_socket_send(Agent* agent, Address* addr, const uint8_t* buf, int len) {
-@@ -163,13 +206,13 @@
+@@ -163,13 +206,13 @@ static int agent_create_stun_addr(Agent* agent, Address* serv_addr) {
      return ret;
    }
  
@@ -92,7 +109,7 @@
    memcpy(&bind_addr, &recv_msg.mapped_addr, sizeof(Address));
    IceCandidate* ice_candidate = agent->local_candidates + agent->local_candidates_count++;
    ice_candidate_create(ice_candidate, agent->local_candidates_count, ICE_CANDIDATE_TYPE_SRFLX, &bind_addr);
-@@ -194,26 +237,21 @@
+@@ -194,26 +237,21 @@ static int agent_create_turn_addr(Agent* agent, Address* serv_addr, const char*
      return -1;
    }
  
@@ -130,7 +147,7 @@
  
    ret = agent_socket_send(agent, serv_addr, send_msg.buf, send_msg.size);
    if (ret < 0) {
-@@ -221,13 +259,15 @@
+@@ -221,13 +259,15 @@ static int agent_create_turn_addr(Agent* agent, Address* serv_addr, const char*
      return -1;
    }
  
@@ -148,7 +165,7 @@
    memcpy(&turn_addr, &recv_msg.relayed_addr, sizeof(Address));
    IceCandidate* ice_candidate = agent->local_candidates + agent->local_candidates_count++;
    ice_candidate_create(ice_candidate, agent->local_candidates_count, ICE_CANDIDATE_TYPE_RELAY, &turn_addr);
-@@ -235,6 +275,7 @@
+@@ -235,6 +275,7 @@ static int agent_create_turn_addr(Agent* agent, Address* serv_addr, const char*
  }
  
  void agent_gather_candidate(Agent* agent, const char* urls, const char* username, const char* credential) {
@@ -156,7 +173,7 @@
    char* pos;
    int port;
    char hostname[64];
-@@ -245,7 +286,9 @@
+@@ -245,7 +286,9 @@ void agent_gather_candidate(Agent* agent, const char* urls, const char* username
    memset(hostname, 0, sizeof(hostname));
  
    if (urls == NULL) {
@@ -166,7 +183,7 @@
      return;
    }
  
-@@ -269,14 +312,17 @@
+@@ -269,14 +312,17 @@ void agent_gather_candidate(Agent* agent, const char* urls, const char* username
        LOGI("Resolved stun/turn server %s:%d", addr_string, port);
  
        if (strncmp(urls, "stun:", 5) == 0) {
@@ -186,7 +203,33 @@
  }
  
  void agent_get_local_description(Agent* agent, char* description, int length) {
-@@ -414,7 +460,8 @@
+@@ -338,6 +384,15 @@ static void agent_create_binding_request(Agent* agent, StunMessage* msg) {
+   stun_msg_finish(msg, STUN_CREDENTIAL_SHORT_TERM, agent->remote_upwd, strlen(agent->remote_upwd));
+ }
+ 
++/* Consent freshness, RFC 7675. An ICE-lite server only ever answers: it learns that
++   we are still there from these, and SRS ends a session that sends none for 30 s. */
++int agent_send_consent_check(Agent* agent) {
++  StunMessage msg;
++  memset(&msg, 0, sizeof(msg));
++  agent_create_binding_request(agent, &msg);
++  return agent_socket_send(agent, &agent->nominated_pair->remote->addr, msg.buf, msg.size);
++}
++
+ void agent_process_stun_request(Agent* agent, StunMessage* stun_msg, Address* addr) {
+   StunMessage msg;
+   StunHeader* header;
+@@ -361,6 +416,9 @@ void agent_process_stun_response(Agent* agent, StunMessage* stun_msg) {
+     case STUN_METHOD_BINDING:
+       if (stun_msg_is_valid(stun_msg->buf, stun_msg->size, agent->remote_upwd) == 0) {
+         agent->nominated_pair->state = ICE_CANDIDATE_STATE_SUCCEEDED;
++        /* An answer proves the peer alive as well as a question does, and an
++           ICE-lite server never asks. */
++        agent->binding_request_time = ports_get_epoch_time();
+       }
+       break;
+     default:
+@@ -414,7 +472,8 @@ void agent_set_remote_description(Agent* agent, char* description) {
        strncpy(agent->remote_upwd, line_start + strlen("a=ice-pwd:"), line_end - line_start - strlen("a=ice-pwd:"));
  
      } else if (strncmp(line_start, "a=candidate:", strlen("a=candidate:")) == 0) {
@@ -196,6 +239,17 @@
          for (i = 0; i < agent->remote_candidates_count; i++) {
            if (strcmp(agent->remote_candidates[i].foundation, agent->remote_candidates[agent->remote_candidates_count].foundation) == 0) {
              break;
+--- a/src/agent.h
++++ b/src/agent.h
+@@ -78,6 +78,8 @@ void agent_get_local_description(Agent* agent, char* description, int length);
+ 
+ int agent_send(Agent* agent, const uint8_t* buf, int len);
+ 
++int agent_send_consent_check(Agent* agent);
++
+ int agent_recv(Agent* agent, uint8_t* buf, int len);
+ 
+ void agent_set_remote_description(Agent* agent, char* description);
 --- a/src/buffer.c
 +++ b/src/buffer.c
 @@ -6,11 +6,27 @@
@@ -226,7 +280,7 @@
    rb->size = size;
    rb->head = 0;
    rb->tail = 0;
-@@ -19,6 +35,10 @@
+@@ -19,6 +35,10 @@ Buffer* buffer_new(int size) {
  }
  
  void buffer_clear(Buffer* rb) {
@@ -237,10 +291,20 @@
    rb->head = 0;
    rb->tail = 0;
  }
-@@ -32,8 +52,18 @@
+@@ -32,8 +52,28 @@ void buffer_free(Buffer* rb) {
    }
  }
  
++/* Said once, not for every frame and packet the network has no room for: at 75 of them
++   a second the console would take more time than the encoder has. */
++static int buffer_full(Buffer* rb) {
++  if (!rb->full) {
++    LOGE("no enough space");
++    rb->full = 1;
++  }
++  return -1;
++}
++
 +/*
 + * head and tail are each written by exactly one side -- push_tail owns tail and
 + * only reads head, peak/pop own head and only read tail -- so this is a
@@ -257,12 +321,32 @@
      return -1;
    }
  
-@@ -57,12 +87,14 @@
+@@ -42,30 +82,33 @@ int buffer_push_tail(Buffer* rb, const uint8_t* data, int size) {
+   int align_size = ALIGN32(size + 4);
+ 
+   if (align_size > free_space) {
+-    LOGE("no enough space");
+-    return -1;
++    return buffer_full(rb);
+   }
+ 
+   int tail_end = (rb->tail + align_size) % rb->size;
+ 
+   if (tail_end < rb->tail) {
+     if (rb->head < align_size) {
+-      LOGE("no enough space");
+-      return -1;
++      return buffer_full(rb);
+     }
+ 
      int* p = (int*)(rb->data + rb->tail);
      *p = size;
      memcpy(rb->data, data, size);
+-    rb->tail = size;
 +    __sync_synchronize();
-     rb->tail = size;
++    /* Aligned like every other entry: from an odd offset a later size word can end up
++       across the end of the buffer, and overwrite what follows it on the heap. */
++    rb->tail = ALIGN32(size);
  
    } else {
      int* p = (int*)(rb->data + rb->tail);
@@ -272,7 +356,11 @@
      rb->tail = tail_end;
    }
  
-@@ -73,6 +105,7 @@
++  rb->full = 0;
+   return size;
+ }
+ 
+@@ -73,6 +116,7 @@ uint8_t* buffer_peak_head(Buffer* rb, int* size) {
    if (!rb || rb->head == rb->tail) {
      return NULL;
    }
@@ -280,15 +368,28 @@
  
    *size = *((int*)(rb->data + rb->head));
  
-@@ -99,6 +132,8 @@
+@@ -99,8 +143,10 @@ void buffer_pop_head(Buffer* rb) {
  
    int head_end = (rb->head + align_size) % rb->size;
  
 +  __sync_synchronize();
 +
    if (head_end < rb->head) {
-     rb->head = *size;
+-    rb->head = *size;
++    rb->head = ALIGN32(*size);
  
+   } else {
+     rb->head = rb->head + align_size;
+--- a/src/buffer.h
++++ b/src/buffer.h
+@@ -11,6 +11,7 @@ typedef struct Buffer {
+   int head;
+   int tail;
+ 
++  int full;  // the last push did not fit
+ } Buffer;
+ 
+ Buffer* buffer_new(int size);
 --- a/src/config.h
 +++ b/src/config.h
 @@ -1,9 +1,6 @@
@@ -319,7 +420,18 @@
  #endif
  
  #ifndef CONFIG_MQTT_BUFFER_SIZE
-@@ -79,4 +76,8 @@
+@@ -57,10 +54,6 @@
+ #define CONFIG_HTTP_BUFFER_SIZE 4096
+ #endif
+ 
+-#ifndef CONFIG_TLS_READ_TIMEOUT
+-#define CONFIG_TLS_READ_TIMEOUT 3000
+-#endif
+-
+ #ifndef CONFIG_KEEPALIVE_TIMEOUT
+ #define CONFIG_KEEPALIVE_TIMEOUT 10000
+ #endif
+@@ -79,4 +72,8 @@
  // Disable MQTT and HTTP signaling
  // #define DISABLE_PEER_SIGNALING 1
  
@@ -330,7 +442,7 @@
  #endif  // CONFIG_H_
 --- a/src/dtls_srtp.c
 +++ b/src/dtls_srtp.c
-@@ -172,18 +172,6 @@
+@@ -172,18 +172,6 @@ int dtls_srtp_init(DtlsSrtp* dtls_srtp, DtlsSrtpRole role, void* user_data) {
  #endif
    dtls_srtp_selfsign_cert(dtls_srtp);
  
@@ -349,7 +461,7 @@
    if (dtls_srtp->role == DTLS_SRTP_ROLE_SERVER) {
      mbedtls_ssl_config_defaults(&dtls_srtp->conf,
                                  MBEDTLS_SSL_IS_SERVER,
-@@ -203,6 +191,16 @@
+@@ -203,6 +191,16 @@ int dtls_srtp_init(DtlsSrtp* dtls_srtp, DtlsSrtpRole role, void* user_data) {
                                  MBEDTLS_SSL_PRESET_DEFAULT);
    }
  
@@ -366,7 +478,7 @@
    dtls_srtp_x509_digest(&dtls_srtp->cert, dtls_srtp->local_fingerprint);
  
    LOGD("local fingerprint: %s", dtls_srtp->local_fingerprint);
-@@ -442,6 +440,15 @@
+@@ -442,6 +440,15 @@ int dtls_srtp_handshake(DtlsSrtp* dtls_srtp, Address* addr) {
      ret = dtls_srtp_handshake_client(dtls_srtp);
    }
  
@@ -382,7 +494,7 @@
    const mbedtls_x509_crt* remote_crt;
    if ((remote_crt = mbedtls_ssl_get_peer_cert(&dtls_srtp->ssl)) != NULL) {
      dtls_srtp_x509_digest(remote_crt, dtls_srtp->actual_remote_fingerprint);
-@@ -454,7 +461,7 @@
+@@ -454,7 +461,7 @@ int dtls_srtp_handshake(DtlsSrtp* dtls_srtp, Address* addr) {
      }
  
    } else {
@@ -393,7 +505,7 @@
  
 --- a/src/ice.c
 +++ b/src/ice.c
-@@ -103,8 +103,8 @@
+@@ -103,8 +103,8 @@ int ice_candidate_from_description(IceCandidate* candidate, char* description, c
    }
  
    if (strncmp(candidate->transport, "UDP", 3) != 0 && strncmp(candidate->transport, "udp", 3) != 0) {
@@ -404,7 +516,7 @@
    }
  
    if (strncmp(type, "host", 4) == 0) {
-@@ -122,8 +122,8 @@
+@@ -122,8 +122,8 @@ int ice_candidate_from_description(IceCandidate* candidate, char* description, c
  
    if (strstr(addrstring, "local") != NULL) {
      if (mdns_resolve_addr(addrstring, &candidate->addr) == 0) {
@@ -417,7 +529,13 @@
      return -1;
 --- a/src/peer_connection.c
 +++ b/src/peer_connection.c
-@@ -7,6 +7,11 @@
+@@ -1,4 +1,5 @@
+ #include <inttypes.h>
++#include <stddef.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <unistd.h>
+@@ -7,6 +8,11 @@
  #include "buffer.h"
  #include "config.h"
  #include "dtls_srtp.h"
@@ -429,7 +547,147 @@
  #include "peer_connection.h"
  #include "ports.h"
  #include "rtcp.h"
-@@ -159,7 +164,27 @@
+@@ -20,6 +26,15 @@
+     pc->state = curr_state;                                           \
+   }
+ 
++/* Video packets just as they went out, so that a lost one can simply be sent again:
++   the server asks for it within a round trip or two. This many cover two seconds. */
++#define HISTORY_PACKETS 512
++
++typedef struct SentPacket {
++  uint16_t size;
++  uint8_t data[CONFIG_MTU + 16];  // the RTP packet and its SRTP tag
++} SentPacket;
++
+ struct PeerConnection {
+   PeerConfiguration config;
+   PeerConnectionState state;
+@@ -51,17 +66,82 @@ struct PeerConnection {
+ 
+   uint32_t remote_assrc;
+   uint32_t remote_vssrc;
++
++  SentPacket* history;  // by sequence number; NULL if there was no memory for it
++
++  uint32_t audio_report_time;
++  uint32_t video_report_time;
++  uint32_t consent_time;
+ };
+ 
++#define SENDER_REPORT_PERIOD 1000
++#define CONSENT_PERIOD 2500
++/* How often to ask again once an answer is overdue. */
++#define CONSENT_RETRY_PERIOD 200
++
+ static void peer_connection_outgoing_rtp_packet(uint8_t* data, size_t size, void* user_data) {
+   PeerConnection* pc = (PeerConnection*)user_data;
++  RtpEncoder* encoder = rtp_get_ssrc(data) == pc->vrtp_encoder.ssrc ? &pc->vrtp_encoder : &pc->artp_encoder;
++  encoder->packets++;
++  encoder->octets += size - sizeof(RtpHeader);
+   dtls_srtp_encrypt_rtp_packet(&pc->dtls_srtp, data, (int*)&size);
++  if (encoder == &pc->vrtp_encoder && pc->history && size <= sizeof(pc->history->data)) {
++    SentPacket* sent = &pc->history[ntohs(((RtpHeader*)data)->seq_number) % HISTORY_PACKETS];
++    memcpy(sent->data, data, size);
++    sent->size = size;
++  }
+   agent_send(&pc->agent, data, size);
+ }
+ 
++/* Generic NACK, RFC 4585: a packet number, then a bit for each of the 16 after it. */
++static void peer_connection_resend(PeerConnection* pc, const uint8_t* nack, const uint8_t* end) {
++  for (; pc->history && nack + 4 <= end; nack += 4) {
++    uint16_t seq = nack[0] << 8 | nack[1];
++    uint32_t wanted = 1 | (uint32_t)(nack[2] << 8 | nack[3]) << 1;
++    for (; wanted; wanted >>= 1, seq++) {
++      SentPacket* sent = &pc->history[seq % HISTORY_PACKETS];
++      if ((wanted & 1) && sent->size && ntohs(((RtpHeader*)sent->data)->seq_number) == seq) {
++        agent_send(&pc->agent, sent->data, sent->size);
++      }
++    }
++  }
++}
++
++/* rtp_timestamp is the one a sample taken right now would get. */
++static void peer_connection_send_report(PeerConnection* pc, RtpEncoder* encoder, uint32_t rtp_timestamp, uint32_t* last) {
++  uint32_t now = ports_get_epoch_time();
++  if (now - *last < SENDER_REPORT_PERIOD) {
++    return;
++  }
++  *last = now;
++
++  uint8_t report[28 + 16];  // SRTCP appends an index and a tag, 14 bytes
++  int size = rtcp_get_sr(report, 28, encoder->ssrc, now, rtp_timestamp, encoder->packets, encoder->octets);
++  dtls_srtp_encrypt_rctp_packet(&pc->dtls_srtp, report, &size);
++  agent_send(&pc->agent, report, size);
++}
++
++/* Ask the peer for a sign of life now and then, and close the connection after
++   CONFIG_KEEPALIVE_TIMEOUT without one. */
++static void peer_connection_keep_alive(PeerConnection* pc) {
++  uint32_t now = ports_get_epoch_time();
++  int silence = now - pc->agent.binding_request_time;
++
++  if (CONFIG_KEEPALIVE_TIMEOUT > 0 && silence > CONFIG_KEEPALIVE_TIMEOUT) {
++    LOGI("binding request timeout");
++    STATE_CHANGED(pc, PEER_CONNECTION_CLOSED);
++    return;
++  }
++
++  int period = silence > CONSENT_PERIOD ? CONSENT_RETRY_PERIOD : CONSENT_PERIOD;
++  if (now - pc->consent_time >= period) {
++    pc->consent_time = now;
++    agent_send_consent_check(&pc->agent);
++  }
++}
++
+ static int peer_connection_dtls_srtp_recv(void* ctx, unsigned char* buf, size_t len) {
+-  int recv_max = 0;
+-  int ret = -1;
++  int ret;
+   DtlsSrtp* dtls_srtp = (DtlsSrtp*)ctx;
+   PeerConnection* pc = (PeerConnection*)dtls_srtp->user_data;
+ 
+@@ -70,16 +150,16 @@ static int peer_connection_dtls_srtp_recv(void* ctx, unsigned char* buf, size_t
+     return pc->agent_ret;
+   }
+ 
+-  while (recv_max < CONFIG_TLS_READ_TIMEOUT && pc->state == PEER_CONNECTION_CONNECTED) {
+-    ret = agent_recv(&pc->agent, buf, len);
+-
+-    if (ret > 0) {
+-      break;
++  /* The handshake runs in here until it is done or the peer has gone. Look at the socket
++     once at a time: mbedTLS sends a lost message again only between two looks, and it
++     takes a 0 for the end of the connection. */
++  if (pc->state == PEER_CONNECTION_CONNECTED) {
++    if ((ret = agent_recv(&pc->agent, buf, len)) > 0) {
++      return ret;
+     }
+-
+-    recv_max++;
++    peer_connection_keep_alive(pc);
+   }
+-  return ret;
++  return pc->state == PEER_CONNECTION_CONNECTED ? MBEDTLS_ERR_SSL_WANT_READ : -1;
+ }
+ 
+ static int peer_connection_dtls_srtp_send(void* ctx, const uint8_t* buf, size_t len) {
+@@ -113,6 +193,13 @@ static void peer_connection_incoming_rtcp(PeerConnection* pc, uint8_t* buf, size
+ #endif
+         }
+         break;
++      case RTCP_RTPFB: {
++        size_t end = pos + 4 * ntohs(rtcp_header->length) + 4;
++        if (rtcp_header->rc == 1 && end <= len && ntohl(((RtcpFb*)rtcp_header)->media) == pc->vrtp_encoder.ssrc) {
++          peer_connection_resend(pc, buf + pos + offsetof(RtcpFb, fci), buf + end);
++        }
++        break;
++      }
+       case RTCP_PSFB: {
+         int fmt = rtcp_header->rc;
+         LOGD("RTCP_PSFB %d", fmt);
+@@ -159,7 +246,27 @@ void* peer_connection_get_sctp(PeerConnection* pc) {
  }
  
  PeerConnection* peer_connection_create(PeerConfiguration* config) {
@@ -457,7 +715,7 @@
    if (!pc) {
      return NULL;
    }
-@@ -174,6 +199,9 @@
+@@ -174,6 +281,9 @@ PeerConnection* peer_connection_create(PeerConfiguration* config) {
  #if (CONFIG_DATA_BUFFER_SIZE) > 0
      LOGI("Datachannel allocates heap size: %d", CONFIG_DATA_BUFFER_SIZE);
      pc->data_rb = buffer_new(CONFIG_DATA_BUFFER_SIZE);
@@ -467,7 +725,7 @@
  #endif
    }
  
-@@ -181,6 +209,9 @@
+@@ -181,6 +291,9 @@ PeerConnection* peer_connection_create(PeerConfiguration* config) {
  #if (CONFIG_AUDIO_BUFFER_SIZE) > 0
      LOGI("Audio allocates heap size: %d", CONFIG_AUDIO_BUFFER_SIZE);
      pc->audio_rb = buffer_new(CONFIG_AUDIO_BUFFER_SIZE);
@@ -477,17 +735,30 @@
  #endif
  
      rtp_encoder_init(&pc->artp_encoder, pc->config.audio_codec,
-@@ -194,6 +225,9 @@
+@@ -194,6 +307,14 @@ PeerConnection* peer_connection_create(PeerConfiguration* config) {
  #if (CONFIG_VIDEO_BUFFER_SIZE) > 0
      LOGI("Video allocates heap size: %d", CONFIG_VIDEO_BUFFER_SIZE);
      pc->video_rb = buffer_new(CONFIG_VIDEO_BUFFER_SIZE);
 +    if (!pc->video_rb) {
 +      LOGE("Video buffer allocation failed");
 +    }
++#endif
++#ifdef ESP_PLATFORM
++    pc->history = heap_caps_calloc(HISTORY_PACKETS, sizeof(SentPacket), MALLOC_CAP_SPIRAM);
++#else
++    pc->history = calloc(HISTORY_PACKETS, sizeof(SentPacket));
  #endif
      rtp_encoder_init(&pc->vrtp_encoder, pc->config.video_codec,
                       peer_connection_outgoing_rtp_packet, (void*)pc);
-@@ -322,13 +356,18 @@
+@@ -213,6 +334,7 @@ void peer_connection_destroy(PeerConnection* pc) {
+     buffer_free(pc->data_rb);
+     buffer_free(pc->audio_rb);
+     buffer_free(pc->video_rb);
++    free(pc->history);
+ 
+     free(pc);
+     pc = NULL;
+@@ -322,13 +444,24 @@ static char* peer_connection_dtls_role_setup_value(DtlsSrtpRole d) {
  
  static void peer_connection_state_new(PeerConnection* pc, DtlsSrtpRole role, int isOfferer) {
    char* description = (char*)pc->temp_buf;
@@ -497,7 +768,14 @@
 +  LOGI("state_new start role=%d offerer=%d", role, isOfferer);
    memset(pc->temp_buf, 0, sizeof(pc->temp_buf));
  
-   dtls_srtp_reset_session(&pc->dtls_srtp);
+-  dtls_srtp_reset_session(&pc->dtls_srtp);
++  for (int i = 0; pc->history && i < HISTORY_PACKETS; i++) {
++    pc->history[i].size = 0;  // encrypted for the last session
++  }
++
++  /* Not dtls_srtp_reset_session(): dtls_srtp_init() starts from nothing, so what the
++     last session still holds would leak, 38 KB with every reconnect. */
++  dtls_srtp_deinit(&pc->dtls_srtp);
    dtls_srtp_init(&pc->dtls_srtp, role, pc);
    pc->dtls_srtp.udp_recv = peer_connection_dtls_srtp_recv;
    pc->dtls_srtp.udp_send = peer_connection_dtls_srtp_send;
@@ -506,7 +784,7 @@
  
    pc->sctp.connected = 0;
  
-@@ -339,15 +378,22 @@
+@@ -339,15 +472,22 @@ static void peer_connection_state_new(PeerConnection* pc, DtlsSrtpRole role, int
      pc->agent.mode = AGENT_MODE_CONTROLLED;
    }
  
@@ -530,7 +808,7 @@
  
    memset(&pc->local_sdp, 0, sizeof(pc->local_sdp));
    // TODO: check if we have video or audio codecs
-@@ -398,9 +444,14 @@
+@@ -398,9 +538,14 @@ static void peer_connection_state_new(PeerConnection* pc, DtlsSrtpRole role, int
    }
  
    pc->b_local_description_created = 1;
@@ -545,7 +823,7 @@
    }
  }
  
-@@ -415,20 +466,24 @@
+@@ -415,20 +560,24 @@ int peer_connection_loop(PeerConnection* pc) {
      case PEER_CONNECTION_NEW:
  
        if (!pc->b_local_description_created) {
@@ -571,7 +849,7 @@
        if (dtls_srtp_handshake(&pc->dtls_srtp, NULL) == 0) {
          LOGD("DTLS-SRTP handshake done");
  
-@@ -443,22 +498,27 @@
+@@ -443,19 +592,26 @@ int peer_connection_loop(PeerConnection* pc) {
        break;
      case PEER_CONNECTION_COMPLETED:
  
@@ -596,20 +874,44 @@
 +      while ((data = buffer_peak_head(pc->audio_rb, &bytes)) != NULL) {
          rtp_encoder_encode(&pc->artp_encoder, data, bytes);
          buffer_pop_head(pc->audio_rb);
-       }
- #endif
- 
++        peer_connection_send_report(pc, &pc->artp_encoder, pc->artp_encoder.timestamp, &pc->audio_report_time);
++      }
++#endif
++
 +#if (CONFIG_VIDEO_BUFFER_SIZE) > 0
 +      while ((data = buffer_peak_head(pc->video_rb, &bytes)) != NULL) {
 +        rtp_encoder_encode(&pc->vrtp_encoder, data, bytes);
 +        buffer_pop_head(pc->video_rb);
-+      }
-+#endif
++        peer_connection_send_report(pc, &pc->vrtp_encoder, ports_get_epoch_time() * 90, &pc->video_report_time);
+       }
+ #endif
+ 
+@@ -503,11 +659,7 @@ int peer_connection_loop(PeerConnection* pc) {
+         }
+       }
+ 
+-      if (CONFIG_KEEPALIVE_TIMEOUT > 0 && (ports_get_epoch_time() - pc->agent.binding_request_time) > CONFIG_KEEPALIVE_TIMEOUT) {
+-        LOGI("binding request timeout");
+-        STATE_CHANGED(pc, PEER_CONNECTION_CLOSED);
+-      }
+-
++      peer_connection_keep_alive(pc);
+       break;
+     case PEER_CONNECTION_FAILED:
+       break;
+@@ -522,6 +674,11 @@ int peer_connection_loop(PeerConnection* pc) {
+   return 0;
+ }
+ 
++void peer_connection_network_changed(PeerConnection* pc) {
++  /* peer_connection_keep_alive() finds an answer overdue and asks at once. */
++  pc->agent.binding_request_time = ports_get_epoch_time() - CONSENT_PERIOD - 1;
++}
 +
- #if (CONFIG_DATA_BUFFER_SIZE) > 0
-       data = buffer_peak_head(pc->data_rb, &bytes);
-       if (data) {
-@@ -532,6 +592,8 @@
+ void peer_connection_set_remote_description(PeerConnection* pc, const char* sdp_text) {
+   char* start = (char*)sdp_text;
+   char* line = NULL;
+@@ -532,6 +689,8 @@ void peer_connection_set_remote_description(PeerConnection* pc, const char* sdp_
    int is_update = 0;
    Agent* agent = &pc->agent;
  
@@ -618,7 +920,7 @@
    while ((line = strstr(start, "\r\n"))) {
      line = strstr(start, "\r\n");
      strncpy(buf, start, line - start);
-@@ -564,8 +626,10 @@
+@@ -564,8 +723,10 @@ void peer_connection_set_remote_description(PeerConnection* pc, const char* sdp_
  
      start = line + 2;
    }
@@ -629,7 +931,7 @@
      return;
    }
  
-@@ -646,10 +710,13 @@
+@@ -646,10 +807,13 @@ char* peer_connection_lookup_sid_label(PeerConnection* pc, uint16_t sid) {
  
  int peer_connection_add_ice_candidate(PeerConnection* pc, char* candidate) {
    Agent* agent = &pc->agent;
@@ -645,6 +947,23 @@
 -  agent->remote_candidates_count++;
    return 0;
  }
+--- a/src/peer_connection.h
++++ b/src/peer_connection.h
+@@ -92,6 +92,14 @@ void peer_connection_destroy(PeerConnection* pc);
+ 
+ void peer_connection_close(PeerConnection* pc);
+ 
++/**
++ * @brief Tell a connection that the device now sends over another network
++ *
++ * The remote peer follows as soon as it sees an ICE check from the new address. If it
++ * does not answer any, the connection closes like one whose peer has gone.
++ */
++void peer_connection_network_changed(PeerConnection* pc);
++
+ int peer_connection_loop(PeerConnection* pc);
+ 
+ int peer_connection_create_datachannel(PeerConnection* pc, DecpChannelType channel_type, uint16_t priority, uint32_t reliability_parameter, char* label, char* protocol);
 --- a/src/peer_signaling.c
 +++ b/src/peer_signaling.c
 @@ -15,6 +15,26 @@
@@ -674,7 +993,7 @@
  #define KEEP_ALIVE_TIMEOUT_SECONDS 60
  #define CONNACK_RECV_TIMEOUT_MS 1000
  
-@@ -52,6 +72,14 @@
+@@ -52,6 +72,14 @@ typedef struct PeerSignaling {
    uint16_t packet_id;
    int id;
  
@@ -689,7 +1008,7 @@
    int proto;  // 0: MQTT, 1: HTTP
    int port;
    char host[HOST_MAX_LEN];
-@@ -159,6 +187,9 @@
+@@ -159,6 +187,9 @@ static void peer_signaling_mqtt_publish(MQTTContext_t* mqtt_ctx, const char* mes
  static void peer_signaling_on_pub_event(const char* msg, size_t size) {
    cJSON *req, *res, *item, *result, *error;
    int id = -1;
@@ -699,7 +1018,7 @@
    char* payload = NULL;
    PeerConnectionState state;
  
-@@ -195,6 +226,7 @@
+@@ -195,6 +226,7 @@ static void peer_signaling_on_pub_event(const char* msg, size_t size) {
          case PEER_CONNECTION_FAILED:
          case PEER_CONNECTION_CLOSED: {
            g_ps.id = id;
@@ -707,7 +1026,7 @@
            peer_connection_create_offer(g_ps.pc);
          } break;
          default: {
-@@ -210,6 +242,7 @@
+@@ -210,6 +242,7 @@ static void peer_signaling_on_pub_event(const char* msg, size_t size) {
        }
  
        if (state == PEER_CONNECTION_NEW) {
@@ -715,7 +1034,7 @@
          peer_connection_set_remote_description(g_ps.pc, item->valuestring);
          result = cJSON_CreateString("");
        }
-@@ -229,6 +262,7 @@
+@@ -229,6 +262,7 @@ static void peer_signaling_on_pub_event(const char* msg, size_t size) {
    } while (0);
  
    if (result || error) {
@@ -723,7 +1042,7 @@
      res = cJSON_CreateObject();
      cJSON_AddStringToObject(res, "jsonrpc", RPC_VERSION);
      cJSON_AddNumberToObject(res, "id", id);
-@@ -244,6 +278,8 @@
+@@ -244,6 +278,8 @@ static void peer_signaling_on_pub_event(const char* msg, size_t size) {
      if (payload) {
        peer_signaling_mqtt_publish(&g_ps.mqtt_ctx, payload);
        free(payload);
@@ -732,7 +1051,7 @@
      }
      cJSON_Delete(res);
    }
-@@ -476,15 +512,27 @@
+@@ -476,15 +512,27 @@ static int peer_signaling_mqtt_subscribe(int subscribed) {
  static void peer_signaling_onicecandidate(char* description, void* userdata) {
    cJSON* res;
    char* payload;
@@ -762,7 +1081,7 @@
      }
      cJSON_Delete(res);
      g_ps.id = 0;
-@@ -497,6 +545,7 @@
+@@ -497,6 +545,7 @@ static void peer_signaling_onicecandidate(char* description, void* userdata) {
      } else {
        peer_signaling_http_post(g_ps.host, g_ps.path, g_ps.port, "", description);
      }
@@ -770,7 +1089,7 @@
    }
  }
  
-@@ -511,6 +560,11 @@
+@@ -511,6 +560,11 @@ int peer_signaling_connect(const char* url, const char* token, PeerConnection* p
      strncpy(g_ps.token, token, sizeof(g_ps.token));
    }
  
@@ -782,10 +1101,37 @@
    g_ps.pc = pc;
    peer_connection_onicecandidate(g_ps.pc, peer_signaling_onicecandidate);
  
-@@ -549,6 +603,15 @@
+@@ -520,8 +574,9 @@ int peer_signaling_connect(const char* url, const char* token, PeerConnection* p
+       snprintf(g_ps.client_id, sizeof(g_ps.client_id), "%s", client_id + 1);
+       snprintf(g_ps.subtopic, sizeof(g_ps.subtopic), "%s/invoke", g_ps.path);
+       snprintf(g_ps.pubtopic, sizeof(g_ps.pubtopic), "%s/result", g_ps.path);
+-      if (peer_signaling_mqtt_connect(g_ps.host, g_ps.port) == 0) {
+-        peer_signaling_mqtt_subscribe(1);
++      if (peer_signaling_mqtt_connect(g_ps.host, g_ps.port) < 0 || peer_signaling_mqtt_subscribe(1) < 0) {
++        ssl_transport_disconnect(&g_ps.net_ctx);
++        return -1;
+       }
+     } break;
+     case 1: {  // HTTP
+@@ -537,9 +592,9 @@ int peer_signaling_connect(const char* url, const char* token, PeerConnection* p
+ void peer_signaling_disconnect() {
+   MQTTStatus_t status = MQTTSuccess;
+ 
+-  if (!g_ps.proto && !peer_signaling_mqtt_subscribe(0)) {
+-    status = MQTT_Disconnect(&g_ps.mqtt_ctx);
+-    if (status != MQTTSuccess) {
++  if (!g_ps.proto) {
++    /* Say goodbye if the broker still listens; let go of the connection either way. */
++    if (peer_signaling_mqtt_subscribe(0) == 0 && (status = MQTT_Disconnect(&g_ps.mqtt_ctx)) != MQTTSuccess) {
+       LOGE("Failed to disconnect with broker: %s", MQTT_Status_strerror(status));
+     }
+ 
+@@ -549,7 +604,20 @@ void peer_signaling_disconnect() {
  }
  
  int peer_signaling_loop() {
+-  MQTT_ProcessLoop(&g_ps.mqtt_ctx);
+-  return 0;
 +  char* payload = g_ps.pending_payload;
 +
 +  if (payload) {
@@ -795,9 +1141,71 @@
 +    free(payload);
 +  }
 +
-   MQTT_ProcessLoop(&g_ps.mqtt_ctx);
-   return 0;
++  if (g_ps.proto) {
++    return 0;  // HTTP keeps no connection
++  }
++
++  MQTTStatus_t status = MQTT_ProcessLoop(&g_ps.mqtt_ctx);
++  return status == MQTTSuccess || status == MQTTNeedMoreBytes ? 0 : -1;
  }
+ #endif  // DISABLE_PEER_SIGNALING
+--- a/src/ports.c
++++ b/src/ports.c
+@@ -27,7 +27,8 @@ int ports_get_host_addr(Address* addr, const char* iface_prefix) {
+ #if CONFIG_USE_LWIP
+   struct netif* netif;
+   int i;
+-  for (netif = netif_list; netif != NULL; netif = netif->next) {
++  /* With two networks up, the address of the one our packets take. */
++  for (netif = netif_default ? netif_default : netif_list; netif != NULL; netif = netif->next) {
+     switch (addr->family) {
+       case AF_INET6:
+         for (i = 0; i < LWIP_IPV6_NUM_ADDRESSES; i++) {
+--- a/src/rtcp.c
++++ b/src/rtcp.c
+@@ -28,6 +28,31 @@ int rtcp_get_pli(uint8_t* packet, int len, uint32_t ssrc) {
+   return 12;
+ }
+ 
++/* Sender report: says which moment an RTP timestamp stands for. Audio and video count
++   from unrelated origins, so a receiver cannot line them up without it, and SRS does
++   not pass a track on to RTMP, HLS or a recording until the first one arrives. */
++int rtcp_get_sr(uint8_t* packet, int len, uint32_t ssrc, uint32_t now_ms, uint32_t rtp_timestamp, uint32_t packets, uint32_t octets) {
++  if (packet == NULL || len != 28)
++    return -1;
++
++  uint32_t words[6] = {
++      htonl(ssrc),
++      htonl(now_ms / 1000 + 2208988800u),  // NTP counts from 1900
++      htonl((uint32_t)(((uint64_t)(now_ms % 1000) << 32) / 1000)),
++      htonl(rtp_timestamp),
++      htonl(packets),
++      htonl(octets),
++  };
++  memset(packet, 0, len);
++  RtcpHeader* rtcp_header = (RtcpHeader*)packet;
++  rtcp_header->version = 2;
++  rtcp_header->type = RTCP_SR;
++  rtcp_header->length = htons((len / 4) - 1);
++  memcpy(packet + 4, words, sizeof(words));
++
++  return len;
++}
++
+ int rtcp_get_fir(uint8_t* packet, int len, int* seqnr) {
+   if (packet == NULL || len != 20 || seqnr == NULL)
+     return -1;
+--- a/src/rtcp.h
++++ b/src/rtcp.h
+@@ -75,6 +75,8 @@ int rtcp_probe(uint8_t* packet, size_t size);
+ 
+ int rtcp_get_pli(uint8_t* packet, int len, uint32_t ssrc);
+ 
++int rtcp_get_sr(uint8_t* packet, int len, uint32_t ssrc, uint32_t now_ms, uint32_t rtp_timestamp, uint32_t packets, uint32_t octets);
++
+ int rtcp_get_fir(uint8_t* packet, int len, int* seqnr);
+ 
+ RtcpRr rtcp_parse_rr(uint8_t* packet);
 --- a/src/rtp.c
 +++ b/src/rtp.c
 @@ -3,6 +3,7 @@
@@ -808,7 +1216,7 @@
  #include "rtp.h"
  #include "utils.h"
  
-@@ -139,6 +140,12 @@
+@@ -139,6 +140,12 @@ static int rtp_encoder_encode_h264(RtpEncoder* rtp_encoder, uint8_t* buf, size_t
    uint8_t *pstart, *pend;
    size_t nalu_size;
  
@@ -821,7 +1229,7 @@
    for (pstart = h264_find_nalu(buf, buf_end); pstart < buf_end; pstart = pend) {
      pend = h264_find_nalu(pstart, buf_end);
      nalu_size = pend - pstart;
-@@ -189,7 +196,7 @@
+@@ -189,7 +196,7 @@ void rtp_encoder_init(RtpEncoder* rtp_encoder, MediaCodec codec, RtpOnPacket on_
      case CODEC_H264:
        rtp_encoder->type = PT_H264;
        rtp_encoder->ssrc = SSRC_H264;
@@ -830,18 +1238,197 @@
        rtp_encoder->encode_func = rtp_encoder_encode_h264;
        break;
      case CODEC_PCMA:
+--- a/src/rtp.h
++++ b/src/rtp.h
+@@ -20,7 +20,7 @@ typedef enum RtpPayloadType {
+   PT_PCMU = 0,
+   PT_PCMA = 8,
+   PT_G722 = 9,
+-  PT_H264 = 96,
++  PT_H264 = 102,  // the one offered with packetization-mode=1, which FU-A needs
+   PT_OPUS = 111
+ 
+ } RtpPayloadType;
+@@ -87,6 +87,8 @@ struct RtpEncoder {
+   int (*encode_func)(RtpEncoder* rtp_encoder, uint8_t* data, size_t size);
+   void* user_data;
+   uint16_t seq_number;
++  uint32_t packets;  // sent so far, for the sender report
++  uint32_t octets;
+   uint32_t ssrc;
+   uint32_t timestamp;
+   uint32_t timestamp_increment;
+--- a/src/socket.c
++++ b/src/socket.c
+@@ -2,9 +2,12 @@
+ #include <string.h>
+ #include <unistd.h>
+ 
++#include "ports.h"
+ #include "socket.h"
+ #include "utils.h"
+ 
++#define SEND_PATIENCE_MS 50
++
+ int udp_socket_add_multicast_group(UdpSocket* udp_socket, Address* mcast_addr) {
+   int ret = 0;
+   struct ip_mreq imreq = {0};
+@@ -124,11 +127,27 @@ int udp_socket_sendto(UdpSocket* udp_socket, Address* addr, const uint8_t* buf,
+       break;
+   }
+ 
+-  if ((ret = sendto(udp_socket->fd, buf, len, 0, sa, sock_len)) < 0) {
+-    LOGE("Failed to sendto: %s", strerror(errno));
+-    return -1;
++  /* A keyframe is a burst of 40-odd packets, which can outrun the Wi-Fi queue. That
++     drains within milliseconds, so wait for it rather than punch a hole in the
++     picture. If it has not in SEND_PATIENCE_MS the link is down, and there is nothing
++     to wait for until something gets through again. */
++  int waited = 0;
++  while ((ret = sendto(udp_socket->fd, buf, len, 0, sa, sock_len)) < 0) {
++    if (udp_socket->stalled) {
++      return -1;
++    }
++    if ((errno != ENOBUFS && errno != ENOMEM) || waited++ == SEND_PATIENCE_MS) {
++      LOGW("cannot send, dropping packets: %s", strerror(errno));
++      udp_socket->stalled = 1;
++      return -1;
++    }
++    ports_sleep_ms(1);
+   }
+ 
++  if (udp_socket->stalled) {
++    LOGI("sending works again");
++    udp_socket->stalled = 0;
++  }
+   return ret;
+ }
+ 
+@@ -240,6 +259,7 @@ int tcp_socket_connect(TcpSocket* tcp_socket, Address* addr) {
+ void tcp_socket_close(TcpSocket* tcp_socket) {
+   if (tcp_socket->fd > 0) {
+     close(tcp_socket->fd);
++    tcp_socket->fd = -1;
+   }
+ }
+ 
+--- a/src/socket.h
++++ b/src/socket.h
+@@ -5,6 +5,7 @@
+ 
+ typedef struct UdpSocket {
+   int fd;
++  int stalled;  // the network queue stayed full, see udp_socket_sendto()
+   Address bind_addr;
+ } UdpSocket;
+ 
 --- a/src/ssl_transport.c
 +++ b/src/ssl_transport.c
-@@ -99,7 +99,11 @@
+@@ -14,6 +14,8 @@
+ #include "ssl_transport.h"
+ #include "utils.h"
+ 
++#define HANDSHAKE_TIMEOUT 15000
++
+ static int ssl_transport_mbedtls_recv_timeout(void* ctx, unsigned char* buf, size_t len, uint32_t timeout) {
+   int ret;
+   fd_set read_fds;
+@@ -28,7 +30,7 @@ static int ssl_transport_mbedtls_recv_timeout(void* ctx, unsigned char* buf, siz
+   if (ret < 0) {
+     return -1;
+   } else if (ret == 0) {
+-    // timeout
++    ret = MBEDTLS_ERR_SSL_WANT_READ;  // 0 would mean that the server hung up
+   } else {
+     if (FD_ISSET(((TcpSocket*)ctx)->fd, &read_fds)) {
+       ret = tcp_socket_recv((TcpSocket*)ctx, buf, len);
+@@ -42,14 +44,14 @@ static int ssl_transport_mbedlts_send(void* ctx, const uint8_t* buf, size_t len)
+   return tcp_socket_send((TcpSocket*)ctx, buf, len);
+ }
+ 
+-int ssl_transport_connect(NetworkContext_t* net_ctx,
+-                          const char* host,
+-                          uint16_t port,
+-                          const char* cacert) {
++static int ssl_transport_try_connect(NetworkContext_t* net_ctx,
++                                     const char* host,
++                                     uint16_t port) {
+   const char* pers = "ssl_client";
+   int ret;
+   Address resolved_addr;
+ 
++  net_ctx->tcp_socket.fd = -1;
+   mbedtls_ssl_init(&net_ctx->ssl);
+   mbedtls_ssl_config_init(&net_ctx->conf);
+   // mbedtls_x509_crt_init(&net_ctx->cacert);
+@@ -93,21 +95,28 @@ int ssl_transport_connect(NetworkContext_t* net_ctx,
+ 
+   memset(&resolved_addr, 0, sizeof(resolved_addr));
+   tcp_socket_open(&net_ctx->tcp_socket, AF_INET);
+-  ports_resolve_addr(host, &resolved_addr);
++  if (ports_resolve_addr(host, &resolved_addr) < 0) {
++    return -1;
++  }
+   addr_set_port(&resolved_addr, port);
+   if ((ret = tcp_socket_connect(&net_ctx->tcp_socket, &resolved_addr) < 0)) {
      return -1;
    }
  
 -  mbedtls_ssl_conf_read_timeout(&net_ctx->conf, CONFIG_TLS_READ_TIMEOUT);
-+  /* Not CONFIG_TLS_READ_TIMEOUT: that constant is also used as a retry *count* in
-+     peer_connection_dtls_srtp_recv(), so it cannot be lowered without shortening
-+     the DTLS handshake budget. This one bounds how long peer_signaling_loop()
-+     sits in select() while an offer waits in pending_payload. */
++  /* How long peer_signaling_loop() may sit in select() while an offer waits in
++     pending_payload. */
 +  mbedtls_ssl_conf_read_timeout(&net_ctx->conf, CONFIG_MQTT_READ_TIMEOUT);
    mbedtls_ssl_set_bio(&net_ctx->ssl, &net_ctx->tcp_socket,
                        ssl_transport_mbedlts_send, NULL, ssl_transport_mbedtls_recv_timeout);
+ 
+   LOGI("start to handshake");
+ 
++  uint32_t start = ports_get_epoch_time();
+   while ((ret = mbedtls_ssl_handshake(&net_ctx->ssl)) != 0) {
+-    if (ret != MBEDTLS_ERR_SSL_WANT_READ && ret != MBEDTLS_ERR_SSL_WANT_WRITE) {
++    if ((ret != MBEDTLS_ERR_SSL_WANT_READ && ret != MBEDTLS_ERR_SSL_WANT_WRITE) ||
++        ports_get_epoch_time() - start > HANDSHAKE_TIMEOUT) {
+       LOGE("ssl handshake error: -0x%x", (unsigned int)-ret);
++      return -1;
+     }
+   }
+ 
+@@ -115,6 +124,17 @@ int ssl_transport_connect(NetworkContext_t* net_ctx,
+   return 0;
+ }
+ 
++int ssl_transport_connect(NetworkContext_t* net_ctx,
++                          const char* host,
++                          uint16_t port,
++                          const char* cacert) {
++  int ret = ssl_transport_try_connect(net_ctx, host, port);
++  if (ret < 0) {
++    ssl_transport_disconnect(net_ctx);  // whatever it had set up so far
++  }
++  return ret;
++}
++
+ void ssl_transport_disconnect(NetworkContext_t* net_ctx) {
+   mbedtls_ssl_config_free(&net_ctx->conf);
+   // mbedtls_x509_crt_free(&net_ctx->cacert);
+@@ -130,7 +150,11 @@ int32_t ssl_transport_recv(NetworkContext_t* net_ctx, void* buf, size_t len) {
+   memset(buf, 0, len);
+   ret = mbedtls_ssl_read(&net_ctx->ssl, buf, len);
+ 
+-  return ret;
++  /* The callers count 0 as "nothing there yet", mbedTLS as "the connection is gone". */
++  if (ret == MBEDTLS_ERR_SSL_WANT_READ) {
++    return 0;
++  }
++  return ret == 0 ? -1 : ret;
+ }
+ 
+ int32_t ssl_transport_send(NetworkContext_t* net_ctx, const void* buf, size_t len) {
+@@ -139,6 +163,7 @@ int32_t ssl_transport_send(NetworkContext_t* net_ctx, const void* buf, size_t le
+   while ((ret = mbedtls_ssl_write(&net_ctx->ssl, buf, len)) <= 0) {
+     if (ret != MBEDTLS_ERR_SSL_WANT_READ && ret != MBEDTLS_ERR_SSL_WANT_WRITE) {
+       LOGE("ssl write error: -0x%x", (unsigned int)-ret);
++      return -1;
+     }
+   }
  

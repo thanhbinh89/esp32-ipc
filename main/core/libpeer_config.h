@@ -71,11 +71,8 @@
 /*
  * How long the signaling task may sit in select() waiting for MQTT data.
  *
- * libpeer used CONFIG_TLS_READ_TIMEOUT (3000) here, but that same constant is a
- * retry *count* in peer_connection_dtls_srtp_recv(), so it cannot be lowered
- * without shortening the DTLS handshake budget -- patches/sepfy__libpeer.patch
- * splits the two. This one only bounds how long an outgoing offer waits for the
- * signaling task to come back round, so keep it short enough that a browser does
- * not give up and long enough that the task is not spinning.
+ * It bounds how long an outgoing offer waits for the signaling task to come back
+ * round, so keep it short enough that a browser does not give up and long enough
+ * that the task is not spinning.
  */
 #define CONFIG_MQTT_READ_TIMEOUT 200

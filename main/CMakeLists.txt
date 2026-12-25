@@ -4,7 +4,8 @@
 #   task/ one FreeRTOS task per file
 set(priv_requires esp_netif esp_video
                   esp_timer esp_driver_i2s esp_driver_i2c
-                  esp_mm esp-dl pedestrian_detect esp_codec_dev libpeer imx219)
+                  esp_mm esp-dl pedestrian_detect esp_codec_dev libpeer imx219
+                  esp_http_client mbedtls lwip)
 
 # hal_netif.c already includes esp_eth.h / esp_wifi.h under the matching #if, so
 # the requirement follows it. Listing both unconditionally made MINIMAL_BUILD
@@ -25,8 +26,8 @@ set(priv_requires esp_netif esp_video
 # broken one, and the next configure narrows it again.
 set(_sdkconfig "${CMAKE_CURRENT_LIST_DIR}/../sdkconfig")
 if(EXISTS "${_sdkconfig}")
-    file(STRINGS "${_sdkconfig}" _netif_eth  REGEX "^CONFIG_APP_NETIF_ETH=y$")
-    file(STRINGS "${_sdkconfig}" _netif_wifi REGEX "^CONFIG_APP_NETIF_WIFI=y$")
+    file(STRINGS "${_sdkconfig}" _netif_eth  REGEX "^CONFIG_APP_NETIF_(ETH|AUTO)=y$")
+    file(STRINGS "${_sdkconfig}" _netif_wifi REGEX "^CONFIG_APP_NETIF_(WIFI|AUTO)=y$")
 else()
     set(_netif_eth TRUE)
     set(_netif_wifi TRUE)
