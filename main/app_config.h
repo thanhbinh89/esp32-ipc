@@ -135,27 +135,19 @@ extern "C" {
 #define H264_MAX_QP         51
 
 /*
- * Size of one bitstream buffer, i.e. the largest encoded frame the driver may
- * hand back.
+ * Size of one bitstream buffer, i.e. the largest encoded frame the driver may hand back.
  *
- * esp_video only computes a size when V4L2 sizeimage is left at 0, and its guess
- * is width * height * bpp / 8 with bpp = 8 for H.264 (esp_video.c:2164) --
- * 2,073,600 B for 1080p, to hold frames that measure 15-100 KB and an IDR that
- * measures at most ~375 KB. Setting sizeimage explicitly returns the difference
- * to PSRAM.
+ * A frame that does not fit stops the video for good: the encoder times out, its rate
+ * control never hears about it, and the next attempt fails the same way until the board is
+ * restarted. It happened once, on a start in a dark room. There the first picture is black,
+ * the exposure then opens up in one step, and the second frame is a full picture of sensor
+ * noise at the quality chosen for black: 580 KB as a rule, which a buffer of 640 KB only
+ * just held.
  *
- * The margin over 375 KB is deliberate and should not be trimmed to fit: an IDR
- * that overruns comes back with V4L2_BUF_FLAG_ERROR and is dropped, and dropping
- * an IDR costs the peer a whole GOP -- H264_I_PERIOD frames, about a second at
- * this frame rate -- of undecodable video. H264_MIN_QP also bounds this from the
- * other side: lowering it lets the rate controller spend more bits per frame, so
- * a smaller QP floor means larger peaks. 375 KB was measured at QP 35; this is
- * now 22.
- *
- * hal_h264_encode() already logs a bad frame, so an undersized buffer shows up as
- * "encoder reported a bad frame" rather than as silent corruption.
+ * So this is the driver's own default, one byte per pixel, three and a half times the
+ * largest frame seen. It costs PSRAM and nothing else.
  */
-#define H264_MAX_FRAME_BYTES (640 * 1024)
+#define H264_MAX_FRAME_BYTES (CAM_WIDTH * CAM_HEIGHT)
 
 /*
  * Frame interval the capture task resamples the sensor to, so the pipeline never

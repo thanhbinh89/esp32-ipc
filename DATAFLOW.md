@@ -21,7 +21,7 @@ graph TD
     DL["ESP-DL Pico s8 v1<br/>preproc -> infer -> NMS"]
     BSTORE["s_boxes[5] + s_box_count<br/>guarded by s_box_mutex"]
     OSDB["osd_draw_boxes_yuv420()<br/>corner marks, in place"]
-    H264["H.264 HW encoder (m2m)<br/>one 640 KB bitstream buffer"]
+    H264["H.264 HW encoder (m2m)<br/>one 2 MB bitstream buffer"]
     VRING["libpeer video ring<br/>300 KB, PSRAM"]
     LP["peer task<br/>RTP -> SRTP -> ICE"]
     NET["Ethernet / Wi-Fi -> browser"]

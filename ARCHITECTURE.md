@@ -354,7 +354,7 @@ sequenceDiagram
     TV->>ENC: hal_h264_open(I period 25, 2 Mbps, QP 22-51)
     ENC->>ENC: S_EXT_CTRLS rate control
     ENC->>ENC: S_FMT OUTPUT YUV420 + REQBUFS 1 USERPTR
-    ENC->>ENC: S_FMT CAPTURE H264, sizeimage 640 KB + REQBUFS 1 MMAP
+    ENC->>ENC: S_FMT CAPTURE H264, sizeimage 2 MB + REQBUFS 1 MMAP
     TV->>ENC: hal_h264_start() - STREAMON both queues
     TV->>CAP: hal_vcap_start() - STREAMON
     TV->>TV: create cap_queue and det_queue, one slot each
@@ -671,7 +671,7 @@ Everything that is **not** a Kconfig option lives in one file,
 | --- | --- | --- |
 | `CAM_WIDTH` / `CAM_HEIGHT` | 1920 / 1080 | the only 1080p mode of either camera, at 30 fps |
 | `VIDEO_QUEUE_LEN` / `CAP_BUF_COUNT` | 1 / 5 | buffer count derives from the queue: + 4 |
-| `ENC_OUT_BUF_COUNT` / `H264_MAX_FRAME_BYTES` | 1 / 640 KB | the driver encodes synchronously, so a second buffer is useless |
+| `ENC_OUT_BUF_COUNT` / `H264_MAX_FRAME_BYTES` | 1 / 2 MB | the driver encodes synchronously, so a second buffer is useless; one frame that does not fit stops the video until a restart |
 | `H264_TARGET_FPS` | 25 | the most the encoder sustains with the detector running |
 | `H264_I_PERIOD` / `BITRATE` / `MIN_QP` / `MAX_QP` | = TARGET_FPS / 2000000 / 22 / 51 | the driver uses the I period as the frame rate too |
 | `DET_WIDTH` / `DET_HEIGHT` / `DET_MAX_BOX` | 240 / 270 / 5 | 1/8 and 1/4 of the frame, exact and even |
@@ -716,7 +716,7 @@ links the packed `.espdl` model into the binary.
 | Allocation | Where | Size | Notes |
 | --- | --- | --- | --- |
 | 5x capture buffers | V4L2 mmap, PSRAM | 5 x 3.1 MB | 1920x1080x1.5 packed YUV420 |
-| 1x H.264 bitstream buffer | V4L2 mmap, PSRAM | 640 KB | explicit `sizeimage`; the driver's guess is 2 MB |
+| 1x H.264 bitstream buffer | V4L2 mmap, PSRAM | 2 MB | one byte per pixel; 640 KB was too little for a start in the dark |
 | encoder reference frame | esp_h264 driver, PSRAM | ~3.1 MB | |
 | encoder reference window + deblocking lines | esp_h264 driver, **internal only** | 150 KB | the largest user of internal RAM; grows with the picture width |
 | 1x detector input image | PSRAM | 127 KB | 240x270x2 RGB565 |
