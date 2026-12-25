@@ -33,21 +33,27 @@ CONFIG_ESP_VIDEO_ENABLE_HW_H264_VIDEO_DEVICE=y
 CONFIG_PARTITION_TABLE_CUSTOM=y
 CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
 
-# esp_hosted is pulled in by the esp_wifi_remote dependency, and its host init is a
-# global constructor that grabs ~39 KB of internal DMA RAM before app_main. Ethernet
-# builds do not need it. APP_NETIF_WIFI selects it back on.
-# CONFIG_ESP_HOSTED_ENABLED is not set
+# Wi-Fi builds only (the component is not linked for Ethernet). esp_hosted takes its
+# DMA buffers from a global constructor, before the scheduler runs, when only ~107 KB
+# of internal RAM exists. At the default queue length of 20 a Wi-Fi build had ~3 KB to
+# spare: adding that much IRAM code or static data boot-looped it with
+# "assert failed: vApplicationGetTimerTaskMemory". 10 gives back 31 KB.
+CONFIG_ESP_HOSTED_SDIO_TX_Q_SIZE=10
+CONFIG_ESP_HOSTED_SDIO_RX_Q_SIZE=10
 
 # WebRTC (libpeer): DTLS-SRTP + PSRAM-backed mbedtls allocations
 CONFIG_MBEDTLS_SSL_PROTO_DTLS=y
 CONFIG_MBEDTLS_SSL_DTLS_SRTP=y
 CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC=y
 
-# NOTE: SPIRAM_USE_MALLOC was tried here to get libpeer's 25 KB PeerConnection out
-# of internal RAM, but it is a project-wide allocator change and we have no
-# measurement of streaming without it. patches/sepfy__libpeer.patch now asks for
-# PSRAM at that one call site instead, so the rest of the system allocates exactly
-# as it always did.
+# Let malloc() overflow into PSRAM, and keep 32 KB that only explicit DMA/internal
+# requests can touch. With SPIRAM_USE_CAPS_ALLOC, malloc() had nowhere else to go, so
+# esp-dl's and lwIP's ordinary allocations ate the RAM that DMA needs. Under streaming
+# load the AES driver then could not get a descriptor, and from that moment on no RTP
+# packet was encrypted again.
+CONFIG_SPIRAM_USE_MALLOC=y
+CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=1024
+CONFIG_SPIRAM_MALLOC_RESERVE_INTERNAL=32768
 
 # EMAC DMA buffers, for CONFIG_APP_NETIF_ETH builds. They come out of internal
 # RAM, which is the scarce resource on this board: the esp-dl model needs a

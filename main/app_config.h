@@ -13,6 +13,15 @@
 extern "C" {
 #endif
 
+/*
+ * The internal RAM worth watching: what DMA can reach.
+ *
+ * MALLOC_CAP_INTERNAL on its own also counts ~38 KB of RTC RAM and TCM, which
+ * SDIO, AES and SHA cannot use. It still read 30 KB free while every AES operation
+ * was failing for want of a descriptor.
+ */
+#define DMA_RAM_CAPS        (MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA)
+
 /* ---------------------------------------------------------------- video ---- */
 
 #define CAM_WIDTH           1920
@@ -23,11 +32,10 @@ extern "C" {
  * their descriptors from the capture task to the encode task.
  *
  * The driver must always keep at least one buffer to DMA into. The application
- * can hold, at once: one in the capture task between DQBUF and xQueueSend,
- * VIDEO_QUEUE_LEN in the queue, and one in the encode task. So the queue has to
- * be CAP_BUF_COUNT - 2, not CAP_BUF_COUNT - 1 -- the latter lets the application
- * own every buffer at the same time, which is the steady state as soon as encode
- * is slower than the sensor.
+ * can hold, at once: one in the capture task between DQBUF and handing it on,
+ * VIDEO_QUEUE_LEN in the queue, one in the encode task and one in the detector.
+ * Any fewer than + 4 lets the application own every buffer at the same time, which
+ * is the steady state as soon as encode is slower than the sensor.
  *
  * Getting this wrong does not fail loudly. With
  * CONFIG_ESP_VIDEO_DISABLE_MIPI_CSI_DRIVER_BACKUP_BUFFER=y,
@@ -38,8 +46,8 @@ extern "C" {
  *
  * Cost is CAM_WIDTH * CAM_HEIGHT * 1.5 = 3,110,400 B of PSRAM per buffer.
  */
-#define CAP_BUF_COUNT       3
-#define VIDEO_QUEUE_LEN     (CAP_BUF_COUNT - 2)
+#define VIDEO_QUEUE_LEN     1
+#define CAP_BUF_COUNT       (VIDEO_QUEUE_LEN + 4)
 
 /*
  * Bitstream buffers on the encoder's capture queue. One is enough, and a second
@@ -95,14 +103,16 @@ extern "C" {
  *    at STREAMON, so it cannot be nudged at runtime either. A joining browser
  *    therefore waits up to one period for its first decodable frame.
  *
- * It is also what libpeer stamps RTP timestamps with (90000 / CONFIG_CODEC_H264_FPS
- * per frame in rtp.c), hence the shared definition. So the rate is not something
- * to measure after the fact and track — it is a contract the capture side has to
- * meet, which is what VIDEO_FRAME_INTERVAL_US enforces.
+ * 25 is the most this chip sustains at 1080p with the detector running, and PSRAM
+ * bandwidth is what sets it. The encoder takes 32.7 ms per frame with the memory
+ * to itself, 37.2 ms while the camera writes to it and 39.2 ms with inference on
+ * top, against a 40 ms frame interval. Falling short is graceful: the encode task
+ * drops frames, and RTP timestamps come from the clock rather than from this
+ * number (patches/sepfy__libpeer.patch), so the receiver's timeline stays right.
  *
  * QP bigger -> compress higher
  */
-#define H264_TARGET_FPS     CONFIG_CODEC_H264_FPS
+#define H264_TARGET_FPS     25
 #define H264_I_PERIOD       H264_TARGET_FPS
 #define H264_BITRATE        2000000
 /* Back to the values chosen for picture quality. They were raised to 35/40 while
@@ -138,80 +148,42 @@ extern "C" {
 #define H264_MAX_FRAME_BYTES (640 * 1024)
 
 /*
- * Sensor period the capture task resamples to, so the pipeline delivers exactly
- * H264_TARGET_FPS.
+ * Frame interval the capture task resamples the sensor to, so the pipeline never
+ * delivers more than H264_TARGET_FPS.
  *
- * Nothing else paces it. The sensor has one 1080p mode and it is 30 fps
- * (CONFIG_CAMERA_OV5647_MIPI_RAW10_1920X1080_30FPS), and the capture rate that
- * reaches the encoder is otherwise set by how fast a buffer comes back round —
- * which moves with load, not with any target. It sat near 15 fps only because the
- * encode loop happened to take ~66 ms; when the detector falls behind and
- * feed_detector() starts skipping, the PPA stage disappears, the loop drops to
- * ~36 ms and the rate doubles to ~28 fps on its own.
- *
- * Both consumers of H264_TARGET_FPS are then wrong by that same ratio:
- *   - the encoder's rate controller budgets H264_BITRATE across H264_TARGET_FPS
- *     frames, so twice the frames is twice the bitrate (measured: 2.4-6.3 Mbps
- *     against a 1.5 Mbps target),
- *   - libpeer advances the RTP timestamp by one fixed step per frame, so the
- *     browser's timeline runs at half real speed. Its jitter buffer never drains
- *     and it asks for a keyframe several times a second, forever.
+ * Nothing else paces it: the rate that reaches the encoder is otherwise set by how
+ * fast a buffer comes back round, which moves with load, not with any target. The
+ * encoder's rate controller budgets H264_BITRATE across H264_TARGET_FPS frames, so
+ * twice the frames is twice the bitrate (measured, when it ran free against a
+ * 12 fps target: 2.4-6.3 Mbps instead of 1.5).
  */
 #define VIDEO_FRAME_INTERVAL_US (1000000 / H264_TARGET_FPS)
 
 /* ------------------------------------------------------------- detector ---- */
 
 /*
- * RGB565 resolution the camera task downscales each frame to before detection.
- *
- * The PPA stores its scale factor as 8.4 fixed point, so only multiples of 1/16
- * are reachable: it computes out = in * (int_part + frag/16) and silently
- * truncates anything else. 1/3 is NOT representable — it becomes 5/16 = 0.3125,
- * which turns a requested 640x360 into an actual 600x337 image sitting in the
- * corner of the buffer, with detections then mapped back by the wrong factor.
- * 480x270 is exactly 4/16 of 1920x1080: 16:9 preserved, no border, and box
- * coordinates scale back by an exact x4.
+ * RGB565 image the detector works on, sampled from the full frame on the
+ * detector's core. The factors (8 across, 4 down) must be exact and even; see
+ * yuv_sample.h. The image is not 16:9, and need not be: the model squashes
+ * whatever it gets to 224x224, so columns beyond that are only extra work.
  */
-#define DET_WIDTH           480
+#define DET_WIDTH           240
 #define DET_HEIGHT          270
 #define DET_MAX_BOX         5
 
-/* Feed buffers the camera task fills and the detector drains. Two lets the camera
- * be at most one frame ahead; when both are held, detection is skipped for that
- * frame and video is unaffected. */
-#define DET_FEED_ELEMENTS   2
-
 /*
- * Feed the detector only every Nth captured frame.
+ * How long the detector waits for a frame the stream does not need before taking
+ * one it does.
  *
- * Measured on target, one PPA downscale costs ~85 ms against ~47 ms for
- * everything else in the encode loop (OSD + H.264 + send), so feeding on every
- * frame caps the stream at ~7.5 fps. Most of that 85 ms is not the scaling: the
- * PPA driver unconditionally cache-write-backs its whole input window before
- * starting the DMA — 1920*1080*12/8 = 3,110,400 bytes per call — and that is not
- * avoidable through its public API.
- *
- * Skipping the call therefore buys back both the scaling and the flush. Trading
- * detection rate for frame rate is the right way round here: pedestrians do not
- * need 7 detections a second, and the detector itself only sustains ~10/s.
- *
- * This was briefly 5, to stop the detector starving IDLE1 on a core it shared
- * with the peer loop. It does not share a core with anything: TASK_CORE_PEER is 0
- * and TASK_CORE_DETECT is 1. At 3 the detector is ~44% of core 1 (4 inferences a
- * second at 12 fps, ~110 ms each), which leaves the idle task plenty, and
- * task_detect.cpp yields a tick per inference besides.
- *
- * What 3 does cost is core 0: the PPA stage averages ~28 ms per frame instead of
- * ~17, taking busy from ~56 ms to ~70 ms against the 83 ms frame interval. Still
- * inside budget, but the margin to watch is wait= in the stats line -- if it
- * approaches zero the encode loop has stopped keeping up and this is the first
- * knob to turn back.
+ * Pacing 30 fps down to 25 leaves five spare frames a second, which is what the
+ * detector runs on, plus any the encoder is too busy for. This is the backstop for
+ * when there are none -- a camera that delivers no more than H264_TARGET_FPS --
+ * and without it detection would simply stop, with nothing in the log to say so.
  */
-#define DET_FEED_EVERY_N    3
+#define DET_MAX_WAIT_MS     500
 
-/* Inferences averaged per timing log line. At DET_FEED_EVERY_N=3 and 12 fps that
- * is 4 inferences a second, so a line every ~4 s: enough to compare feed
- * resolutions or preprocessor settings without flooding the log. */
+/* Inferences averaged per timing log line. At five inferences a second that is a
+ * line every ~3 s: enough to compare settings without flooding the log. */
 #define DET_TIMING_WINDOW   16
 
 /* OSD marks: colour in YUV (red), stroke thickness and corner-arm length in luma
@@ -283,7 +255,7 @@ extern "C" {
  * keeps the cadence it was written against.
  *
  * Once COMPLETED, no iteration counter is running any more and the loop is only
- * draining the media rings, where the deadlines are the 83 ms frame interval and
+ * draining the media rings, where the deadlines are the 40 ms frame interval and
  * the 20 ms audio packet -- so a pass every 5 ms is still far more often than
  * anything needs.
  *
@@ -299,6 +271,13 @@ extern "C" {
 
 /* ------------------------------------------------------------ scheduling ---- */
 
+/* Where the stacks of the speaker and stats tasks live. They are idle most of the
+ * time, and internal RAM is better spent on DMA and the detector. Such a task must
+ * not write to flash (NVS included): the cache, and its stack with it, is off
+ * meanwhile. The signaling task is idle too, but it does TLS, and that has not been
+ * tried from a PSRAM stack. */
+#define COLD_STACK_CAPS         MALLOC_CAP_SPIRAM
+
 #define TASK_AUDIO_STACK_SIZE   4096
 #define TASK_SPEAKER_STACK_SIZE 3072
 #define TASK_VIDEO_STACK_SIZE   4096
@@ -309,57 +288,52 @@ extern "C" {
 #define TASK_DETECT_STACK_SIZE  8192
 
 /*
- * Priorities, ordered by how hard the deadline is.
+ * Priorities.
  *
- * The peer loop is highest: it drives ICE, the DTLS handshake and the RTP drain,
- * and a late RTP burst shows up at the far end as jitter. It outranks the
- * signaling loop, which only polls MQTT every 10 ms and has no deadline at all.
+ * Capture and encode come first, although their deadline is not the hardest,
+ * because of what a delay costs. The encode task spends 39 of every 40 ms asleep,
+ * waiting for hardware, and needs the CPU for under 2 ms per frame -- but it needs
+ * it at once: until it runs, the encoder sits idle and the whole pipeline with it.
+ * Below the peer task it waited out whatever RTP burst was in progress, 3.4 ms on
+ * average and 48 ms per frame all told, which cost 25 fps -> 20. Above it, 0.06 ms.
+ * The peer task gives up almost nothing in return.
  *
- * Audio, capture and encode share one level. Audio has the hardest deadline of
- * the three -- esp_codec_dev_read() every 20 ms or the I2S RX ring overruns --
- * so on paper it belongs above video, and it used to be. It sits level for now
- * because no audio dropout has ever been observed and because task_audio.cpp
- * still discards webrtc_send_audio()'s return value, which means a dropout would
- * be silent anyway. Fix the reporting before re-raising the priority, otherwise
- * there is no way to tell whether the change did anything.
+ * The peer loop is next: it drives ICE, the DTLS handshake and the RTP drain, and a
+ * late RTP burst shows up at the far end as jitter. It outranks the signaling loop,
+ * which only polls MQTT every 10 ms and has no deadline at all.
  *
- * The detector is below video on purpose: one inference is ~110 ms of solid CPU
- * against a ~83 ms frame interval, so at an equal level it would displace whole
- * frames. Detection is best-effort by construction -- feed_detector() skips when
- * no buffer is free -- so what it loses is detections, never frames.
+ * Audio has a real deadline -- esp_codec_dev_read() every 20 ms or the I2S RX ring
+ * overruns -- so on paper it belongs higher. It stays here because no dropout has
+ * ever been observed, and because task_audio.cpp discards webrtc_send_audio()'s
+ * return value, so a dropout would be silent anyway. Fix the reporting before
+ * raising the priority, otherwise there is no way to tell whether it did anything.
+ *
+ * The detector is alone on core 1, so its number matters only to unpinned system
+ * tasks (lwIP, esp_hosted), which should win.
  */
 #define TASK_PRIO_AUDIO         5
 #define TASK_PRIO_SPEAKER       5   /* same class as the mic: one I2S deadline each */
 #define TASK_PRIO_PEER          6   /* peer loop */
-#define TASK_PRIO_VIDEO_CAP     5
-#define TASK_PRIO_VIDEO_ENC     5
+#define TASK_PRIO_VIDEO_CAP     7
+#define TASK_PRIO_VIDEO_ENC     7
 #define TASK_PRIO_VIDEO_INIT    4   /* lowered to TASK_PRIO_STATS once set up */
-#define TASK_PRIO_DETECT        4   /* core 1, below video */
+#define TASK_PRIO_DETECT        4   /* core 1 */
 #define TASK_PRIO_WEBRTC        3   /* signaling loop */
 #define TASK_PRIO_STATS         1
 
 /*
  * Core 0 runs the whole media path plus the network; core 1 runs only the
- * detector.
+ * detector, including the work of making its images.
  *
- * The peer loop stays on core 0 with video above it in nothing but priority, and
- * that is deliberate. Attaching a browser over Wi-Fi used to add ~70 ms per frame
- * to the encode loop, which looked exactly like the peer task preempting video
- * and cost 15 fps -> 5-7. It was not. The same firmware over Ethernet, with the
- * peer task in this same place, shows no regression at all: enc stays 34-42 ms
- * with a browser attached, busy 50-64 ms, send_fail=0, full frame rate. The cost
- * was esp_hosted -- four SDIO tasks at priority 23, above everything here, and
- * ~128 KB of internal RAM which forced the PeerConnection struct and every RTP
- * buffer into PSRAM to contend with the H.264 encoder.
+ * Core 0 has room for it, because the expensive stages are hardware: with a 2 Mbps
+ * stream going out it is still more than half idle. Even so, attaching a browser over
+ * Wi-Fi once added ~70 ms per frame to the encode loop, while Ethernet showed
+ * nothing. Two likely causes have been found and fixed since, though not yet
+ * confirmed on a radio: the encode task ranked below the peer task (see above), and
+ * DMA-capable RAM ran out, after which the peer task did little but print AES errors.
  *
- * So do not re-tune these against a Wi-Fi measurement. Whatever a Wi-Fi trace
- * says about scheduling is being told by the transport, not by these numbers.
- *
- * Both cores have headroom as configured: core 0 runs ~70 ms busy against the
- * 83 ms frame interval, core 1 about 44 % duty (one ~110 ms inference per
- * DET_FEED_EVERY_N frames at 12 fps). Pinning is kept rather than leaving tasks
- * unpinned because it is what makes the per-stage timings in the 1 Hz stats line
- * comparable between runs -- every diagnosis in this file was reached that way.
+ * Pinning is kept rather than leaving tasks unpinned because it is what makes the
+ * per-stage timings in the 1 Hz stats line comparable between runs.
  */
 #define TASK_CORE_VIDEO         0   /* capture, OSD, encode */
 #define TASK_CORE_AUDIO         0

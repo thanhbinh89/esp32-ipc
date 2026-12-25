@@ -84,9 +84,7 @@ bool webrtc_is_streaming(void) {
  * Serialising these against the loop meant a frame could not even be memcpy'd
  * while the previous one was being transmitted, and a 1080p IDR is 40-odd UDP
  * sends over SDIO. Measured on target: 43% of frames were dropped after a full
- * 37 ms encode, and because libpeer steps the RTP timestamp once per frame it
- * actually sends, those drops skewed the receiver's timeline exactly the way
- * over-feeding the encoder did.
+ * 37 ms encode.
  */
 static int webrtc_send(int (*send)(PeerConnection *, const uint8_t *, size_t),
                        const uint8_t *buf, size_t len) {

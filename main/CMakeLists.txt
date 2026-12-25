@@ -3,7 +3,7 @@
 #   core/ app services shared by tasks, no FreeRTOS task ownership
 #   task/ one FreeRTOS task per file
 set(priv_requires esp_netif esp_video
-                  esp_timer esp_driver_ppa esp_driver_i2s esp_driver_i2c
+                  esp_timer esp_driver_i2s esp_driver_i2c
                   esp_mm esp-dl pedestrian_detect esp_codec_dev libpeer)
 
 # hal_netif.c already includes esp_eth.h / esp_wifi.h under the matching #if, so

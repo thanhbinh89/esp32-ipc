@@ -45,7 +45,7 @@ esp_err_t hal_vcap_release(hal_vcap_t *cap, const hal_vcap_frame_t *frame);
 
 /*
  * Publish CPU edits to rows [y_first, y_last] of a held frame, so the DMA
- * consumers that read it next — the H.264 encoder, the PPA — see them.
+ * consumer that reads it next — the H.264 encoder — sees them.
  *
  * The frame arrives and leaves by DMA, so a frame the CPU never wrote needs no
  * call at all; writing back all ~3 MB every time costs far more than the edits.

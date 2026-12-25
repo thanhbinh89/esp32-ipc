@@ -103,7 +103,7 @@ void task_speaker(void *arg) {
     esp_codec_dev_handle_t codec = hal_audio_get_handle();
     if (!codec) {
         ESP_LOGE(TAG, "codec not initialized");
-        vTaskDelete(NULL);
+        vTaskDeleteWithCaps(NULL);
         return;
     }
 
@@ -113,7 +113,7 @@ void task_speaker(void *arg) {
     s_jitter = xStreamBufferCreate(AUDIO_SPK_JITTER_BYTES, AUDIO_SAMPLES_PER_PACKET);
     if (!s_jitter) {
         ESP_LOGE(TAG, "jitter buffer alloc failed");
-        vTaskDelete(NULL);
+        vTaskDeleteWithCaps(NULL);
         return;
     }
 

@@ -22,10 +22,10 @@ static const char *TAG = "main";
  * report what each boot step costs rather than guessing at the budget.
  */
 static void log_internal_ram(const char *stage) {
-    ESP_LOGI(TAG, "internal RAM after %-14s: free %6u, largest block %6u",
+    ESP_LOGI(TAG, "DMA RAM after %-14s: free %6u, largest block %6u",
              stage,
-             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
-             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
+             (unsigned)heap_caps_get_free_size(DMA_RAM_CAPS),
+             (unsigned)heap_caps_get_largest_free_block(DMA_RAM_CAPS));
 }
 
 /*
@@ -49,8 +49,8 @@ extern "C" void app_main(void) {
         /* Uplink and downlink are separate tasks; see task_speaker.h for why.
          * The speaker goes first because it owns the power-on tone, and because
          * its jitter buffer has to exist before task_webrtc can accept a peer. */
-        xTaskCreatePinnedToCore(task_speaker, "speaker", TASK_SPEAKER_STACK_SIZE, NULL,
-                                TASK_PRIO_SPEAKER, NULL, TASK_CORE_SPEAKER);
+        xTaskCreatePinnedToCoreWithCaps(task_speaker, "speaker", TASK_SPEAKER_STACK_SIZE, NULL,
+                                        TASK_PRIO_SPEAKER, NULL, TASK_CORE_SPEAKER, COLD_STACK_CAPS);
         xTaskCreatePinnedToCore(task_audio, "audio", TASK_AUDIO_STACK_SIZE, NULL,
                                 TASK_PRIO_AUDIO, NULL, TASK_CORE_AUDIO);
     } else {
@@ -59,8 +59,8 @@ extern "C" void app_main(void) {
     log_internal_ram("audio");
 
     ESP_LOGI(TAG, "Starting video task...");
-    xTaskCreatePinnedToCore(task_video, "camera", TASK_VIDEO_STACK_SIZE, NULL,
-                            TASK_PRIO_VIDEO_INIT, NULL, TASK_CORE_VIDEO);
+    xTaskCreatePinnedToCoreWithCaps(task_video, "camera", TASK_VIDEO_STACK_SIZE, NULL,
+                                    TASK_PRIO_VIDEO_INIT, NULL, TASK_CORE_VIDEO, COLD_STACK_CAPS);
 
     ESP_LOGI(TAG, "Starting WebRTC task...");
     xTaskCreatePinnedToCore(task_webrtc, "webrtc", TASK_WEBRTC_STACK_SIZE, NULL,

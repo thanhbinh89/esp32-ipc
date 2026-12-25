@@ -9,9 +9,9 @@ extern "C" {
  * devices, starts the detector and its own capture/encode sub-tasks, then stays
  * on as a 1 Hz statistics logger.
  *
- * Each captured YUV420 frame is shared with the detector (PPA-downscaled to
- * RGB565), has the latest detection boxes burned in, is H.264-encoded and pushed
- * to the peer. Runs at whatever rate the sensor delivers; there is no pacing.
+ * The sensor's 30 fps are paced to H264_TARGET_FPS. A frame that is kept has the
+ * latest detection boxes burned in, is H.264-encoded and pushed to the peer; one
+ * that is dropped goes to the detector instead, when it is ready for one.
  *
  * Must be started after networking has an IP.
  */

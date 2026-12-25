@@ -134,7 +134,15 @@ static esp_err_t netif_start(void) {
     ESP_RETURN_ON_ERROR(esp_wifi_set_config(WIFI_IF_STA, &wifi_config), TAG, "set config failed");
 
     ESP_LOGI(TAG, "starting wifi");
-    return esp_wifi_start();
+    ESP_RETURN_ON_ERROR(esp_wifi_start(), TAG, "wifi start failed");
+
+    /* The default, WIFI_PS_MIN_MODEM, sleeps the radio between beacons. This is a
+     * mains-powered camera sending ~25 bursts a second, so all that buys is
+     * latency on everything the browser sends back. */
+    if (esp_wifi_set_ps(WIFI_PS_NONE) != ESP_OK) {
+        ESP_LOGW(TAG, "could not disable modem sleep");
+    }
+    return ESP_OK;
 }
 
 #endif /* CONFIG_APP_NETIF_ETH */
