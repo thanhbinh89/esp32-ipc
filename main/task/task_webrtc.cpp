@@ -122,11 +122,11 @@ void task_webrtc(void *arg) {
 
     PeerConfiguration cfg = {};
     cfg.ice_servers[0].urls = CONFIG_STUN_URL;
-    if (CONFIG_TURN) {
-        cfg.ice_servers[1].urls = CONFIG_TURN_URL;
-        cfg.ice_servers[1].username = CONFIG_TURN_USERNAME;
-        cfg.ice_servers[1].credential = CONFIG_TURN_CREDENTIAL;
-    }
+#if CONFIG_TURN
+    cfg.ice_servers[1].urls = CONFIG_TURN_URL;
+    cfg.ice_servers[1].username = CONFIG_TURN_USERNAME;
+    cfg.ice_servers[1].credential = CONFIG_TURN_CREDENTIAL;
+#endif
 
     cfg.audio_codec = CODEC_PCMA;
     cfg.video_codec = CODEC_H264;
