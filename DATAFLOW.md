@@ -11,41 +11,41 @@ For structure, tasks and boot order see [ARCHITECTURE.md](ARCHITECTURE.md).
 
 ```mermaid
 graph TD
-    OV["OV5647 sensor<br/>RAW10 1920x1080 @30fps"]
+    OV["IMX219 or OV5647<br/>RAW10 1920x1080 @30fps"]
     CSI["MIPI-CSI RX + ISP<br/>(esp_video)"]
-    CAPBUF["cap_mmap[0..2]<br/>3 x 3 110 400 B<br/>packed YUV420"]
-    CAPQ["cap_queue<br/>FreeRTOS queue, len 2<br/>carries struct v4l2_buffer only"]
-    PPA["PPA SRM<br/>YUV420 -> RGB565<br/>scale 1/4, BT.601 limited"]
-    FEED["feed pipeline<br/>2 x 259 200 B RGB565<br/>SPIRAM, 128-B aligned"]
+    CAPBUF["capture buffers<br/>5 x 3 110 400 B<br/>packed YUV420, PSRAM"]
+    PACE{"video_cap:<br/>on the 25 fps grid?"}
+    CAPQ["cap_queue, len 1<br/>descriptors only"]
+    DETQ["det_queue, len 1<br/>descriptors only"]
+    SAMPLE["yuv420_sample_rgb565()<br/>CPU, core 1<br/>-> 240x270 RGB565"]
     DL["ESP-DL Pico s8 v1<br/>preproc -> infer -> NMS"]
-    BSTORE["s_boxes[10] + s_box_count<br/>guarded by s_box_mutex"]
-    OSDB["osd_draw_boxes_yuv420()<br/>corner marks, in place<br/>reports dirtied row bands"]
-    H264["H.264 HW encoder (m2m)<br/>OUTPUT: USERPTR YUV420<br/>CAPTURE: MMAP bitstream"]
-    ENCBUF["enc_out_mmap<br/>2 slots"]
-    LP["libpeer<br/>RTP -> SRTP -> ICE"]
+    BSTORE["s_boxes[5] + s_box_count<br/>guarded by s_box_mutex"]
+    OSDB["osd_draw_boxes_yuv420()<br/>corner marks, in place"]
+    H264["H.264 HW encoder (m2m)<br/>one 640 KB bitstream buffer"]
+    VRING["libpeer video ring<br/>300 KB, PSRAM"]
+    LP["peer task<br/>RTP -> SRTP -> ICE"]
     NET["Ethernet / Wi-Fi -> browser"]
 
     MIC["ES8311 mic<br/>16-bit mono 8 kHz"]
-    PCM["pcm[160] int16<br/>320 B = 20 ms"]
-    G711["g711a[160]<br/>A-law"]
+    G711["g711a[160]<br/>A-law, 20 ms"]
+    ARING["libpeer audio ring"]
+    JIT["speaker jitter buffer<br/>160 ms of A-law"]
+    SPK["ES8311 DAC"]
 
-    OV --> CSI --> CAPBUF
-    CAPBUF -- "index via" --> CAPQ
-    CAPQ --> PPA
-    CAPBUF -. "read by PPA" .-> PPA
-    PPA --> FEED --> DL --> BSTORE
-    BSTORE -- "x4 upscale" --> OSDB
-    CAPBUF -. "written in place" .-> OSDB
-    OSDB --> H264
-    H264 --> ENCBUF --> LP
-    MIC --> PCM --> G711 --> LP
+    OV --> CSI --> CAPBUF --> PACE
+    PACE -- "yes" --> OSDB --> CAPQ --> H264 --> VRING --> LP
+    PACE -- "no: spare frame,<br/>if the detector is waiting" --> DETQ --> SAMPLE --> DL --> BSTORE
+    BSTORE -- "x8, x4" --> OSDB
+    MIC --> G711 --> ARING --> LP
     LP --> NET
+    LP -- "PCMA from the browser" --> JIT --> SPK
 ```
 
-Two independent producer paths (video, audio) converge on a single `PeerConnection`
-serialised by the mutex inside `webrtc_api`. The detection path is a **side branch**: it never blocks the
-encode path, and its output reaches the stream only as OSD pixels drawn into a later
-frame.
+One rule shapes this picture: **the hardware encoder is the bottleneck, so nothing is
+allowed to make it wait.** It needs 39 of the 40 ms in every frame interval (§7). The
+encode task therefore does nothing but encode and copy the result into a ring. Boxes are
+drawn on the next frame while the encoder is still busy with the current one, and
+detection lives on the frames the stream throws away.
 
 ---
 
@@ -53,18 +53,27 @@ frame.
 
 ### 2.1 Capture task
 
-`video_capture_task` ([task_video.cpp:141](main/task/task_video.cpp#L141)) is a tight loop
-with no delay:
+`video_capture_task` in [task_video.cpp](main/task/task_video.cpp) drains the camera as
+fast as it delivers and decides, per frame, who gets it:
 
 ```
-VIDIOC_DQBUF(cap_fd, CAPTURE/MMAP) -> item.buf     ; blocks until a frame is ready
-stat_cap++
-xQueueSend(cap_queue, &item, 0)                    ; non-blocking
-  on failure: stat_cap_drop++                      ; buffer is NOT re-queued (see §10)
+frame = VIDIOC_DQBUF                               ; blocks until the sensor finishes one
+if not on the 25 fps grid, or the detector is starved:
+    pace_drop++   -> spare frame
+elif cap_queue is full:
+    cap_drop++    -> spare frame                   ; the encoder is behind
+else:
+    draw the latest boxes, publish the rows drawn on
+    cap++         -> encoder
+
+spare frame: to the detector if it is waiting for one, else straight back to the driver
 ```
 
-Only the `struct v4l2_buffer` descriptor travels through the queue — 3 MB of pixel data
-never gets copied. The consumer resolves `cap_mmap[item.buf.index]` to reach the frame.
+Only the descriptor travels through a queue. 3 MB of pixels never gets copied. The queue
+is checked before drawing, so a frame the detector gets never has boxes on it.
+
+`on_frame_grid()` advances a deadline by `VIDEO_FRAME_INTERVAL_US` per accepted frame, so
+30 fps in gives an exact 25 fps out: one frame in six is dropped, every 200 ms.
 
 ### 2.2 Encode task
 
@@ -72,163 +81,117 @@ never gets copied. The consumer resolves `cap_mmap[item.buf.index]` to reach the
 sequenceDiagram
     autonumber
     participant CAP as video_cap
-    participant Q as cap_queue (len 2)
     participant ENC as video_enc
-    participant WT as webrtc state
-    participant PPA as PPA (SRM)
-    participant FP as feed pipeline
-    participant BSTORE as s_boxes (mutex)
+    participant BST as s_boxes (mutex)
     participant HW as H.264 m2m device
-    participant LP as libpeer
+    participant RB as libpeer video ring
+    participant PT as peer task
 
-    CAP->>CAP: VIDIOC_DQBUF(cap_fd) -> buf.index, buf.bytesused
-    CAP->>Q: xQueueSend(item, timeout 0)
-    Note over CAP: if full -> stat_cap_drop++, buffer returned to the driver
-
-    ENC->>Q: xQueueReceive(portMAX_DELAY)
-    ENC->>ENC: yuv_frame = cap_mmap[buf.index]
-
-    ENC->>WT: webrtc_take_keyframe_request()
-    alt keyframe pending
-        ENC->>HW: VIDIOC_S_EXT_CTRLS FORCE_KEY_FRAME=1
-    end
-
-    rect rgb(240,244,250)
-        Note over ENC,FP: only when CONFIG_APP_ENABLE_AI = y
-        ENC->>FP: frame_pool_acquire()
-        alt element available
-            ENC->>PPA: ppa_do_scale_rotate_mirror(BLOCKING)<br/>in 1920x1080 YUV420 -> out 480x270 RGB565
-            alt PPA ok
-                ENC->>ENC: esp_cache_msync(elem->buffer, 259200, DIR_M2C)
-                ENC->>FP: frame_pool_submit() -> xSemaphoreGive(ready_sem)
-            else PPA failed
-                ENC->>FP: frame_pool_release() (return unused)
-            end
-        else no free element (detector busy)
-            Note over ENC: skip detection for this frame, keep encoding
-        end
-
-        ENC->>BSTORE: osd_draw_boxes_yuv420(yuv_frame)
-        BSTORE-->>ENC: snapshot boxes under s_box_mutex
-        ENC->>ENC: osd_draw_boxes_yuv420() - corner marks, coords x4, red
-    end
-
-    ENC->>CAP: hal_vcap_publish_rows() per dirtied band
-
-    ENC->>HW: VIDIOC_QBUF(OUTPUT, USERPTR = yuv_frame, length = bytesused)
-    ENC->>HW: VIDIOC_DQBUF(CAPTURE/MMAP) -> enc_out_buf
-    ENC->>ENC: stat_enc++, stat_bytes += bytesused
-
-    alt PC completed and bytesused non-zero
-        ENC->>LP: webrtc_send_video(..., 2 ms)
-        alt lock acquired
-            ENC->>LP: peer_connection_send_video(bits.data, bytesused)
-            LP-->>ENC: ok -> stat_send_ok++ / negative -> stat_send_fail++
-            LP-->>ENC: lock released inside webrtc_api
-        else timeout
-            ENC->>ENC: stat_send_fail++ (frame dropped)
-        end
-    end
-
-    ENC->>CAP: VIDIOC_QBUF(cap_fd, cap_item.buf) - recycle camera buffer
-    ENC->>HW: VIDIOC_DQBUF(enc_in_buf) - reclaim encoder input slot
-    ENC->>HW: VIDIOC_QBUF(enc_out_buf) - recycle bitstream slot
+    CAP->>BST: get_boxes() - snapshot of the latest result
+    CAP->>CAP: osd_draw_boxes_yuv420() - corner marks, in place
+    CAP->>CAP: hal_vcap_publish_rows() per dirtied band
+    CAP->>ENC: cap_queue: descriptor
+    ENC->>ENC: webrtc_take_keyframe_request()
+    ENC->>HW: QBUF(OUTPUT, USERPTR = the capture buffer)
+    ENC->>HW: DQBUF(CAPTURE) - this is what starts the encode, and blocks for all of it
+    ENC->>HW: DQBUF(OUTPUT) - reclaim the input slot
+    ENC->>CAP: hal_vcap_release() - before sending, so the driver gets it back early
+    ENC->>RB: webrtc_send_video() - memcpy into the ring, lock-free
+    ENC->>HW: QBUF(CAPTURE) - recycle the bitstream buffer
+    PT->>RB: drained every 5 ms: packetise, encrypt, sendto()
 ```
+
+The send stage is only a `memcpy`. RTP fragmentation, SRTP and the UDP transmit all
+happen later, on the `peer` task.
 
 ### 2.3 Buffer ownership over one frame
 
-| Stage                                                  | Owner of`cap_mmap[i]` | Notes                                     |
-| ------------------------------------------------------ | ----------------------- | ----------------------------------------- |
-| after`VIDIOC_QBUF`                                   | camera DMA              | driver writes ISP output                  |
-| after`VIDIOC_DQBUF`                                  | `video_cap`           | descriptor pushed to`cap_queue`         |
-| dequeued from`cap_queue`                             | `video_enc`           | read by PPA, then written in place by OSD |
-| `VIDIOC_QBUF(OUTPUT, USERPTR)` .. `DQBUF(CAPTURE)` | H.264 encoder           | read-only for the encoder                 |
-| after`VIDIOC_QBUF(cap_fd)`                           | camera DMA again        | cycle repeats                             |
+| Stage | Owner of the capture buffer | Notes |
+| --- | --- | --- |
+| after `VIDIOC_QBUF` | camera DMA | driver writes ISP output |
+| after `VIDIOC_DQBUF` | `video_cap` | draws the boxes if the frame is to be sent, then hands it to exactly one consumer |
+| from `cap_queue` | `video_enc` | read by the encoder hardware |
+| from `det_queue` | `detect` | read by the CPU for ~18 ms, never written |
+| after `hal_vcap_release()` | camera DMA again | cycle repeats |
 
-The frame is never copied. OSD boxes are drawn **into the same buffer the encoder
-reads**, which is why the `DIR_C2M` writeback before `VIDIOC_QBUF(OUTPUT)` is mandatory.
+A frame has one owner at a time, so nothing here is reference-counted. The detector's
+frames have never had boxes drawn on them, because the encoder never sees those frames.
 
-There is one encoder input slot (`REQBUFS count = 1`, `USERPTR`) and
-`ENC_OUT_BUF_COUNT = 2` bitstream slots, so the encoder can start the next frame while
-the previous bitstream is still being packetised and sent. Each bitstream buffer is
-mapped separately and `hal_h264_encode()` returns the pointer for the buffer index the
-driver actually handed back, so the send never reads the wrong slot.
+The application can hold four buffers at once: one in the capture task, one queued, one
+encoding, one with the detector. `CAP_BUF_COUNT` is one more than that. With fewer, the
+CSI driver runs out and silently overwrites the buffer it just filled: no counter, no
+log, just a lower `cap`.
+
+There is one encoder input slot (`USERPTR`) and one bitstream buffer. The driver encodes
+synchronously inside `VIDIOC_DQBUF`, so a second bitstream buffer would never be used.
 
 ---
 
 ## 3. Detection side branch
 
-### 3.1 The feed pipeline
+### 3.1 Where its frames come from
 
-[frame_pool.cpp](main/core/frame_pool.cpp) is a two-list ring: every
-element is on the `free_list`, on the `ready_list`, or checked out by a task — the
-`checked_out` flag says which.
+The detector **pulls**. When it is ready for another image it calls the `det_fill_fn` it
+was given at start, which raises `det_wants_frame` and blocks on `det_queue`. The capture
+task checks that flag whenever it has a frame the encoder is not getting:
 
-```mermaid
-stateDiagram-v2
-    [*] --> Free: frame_pool_new()<br/>allocates 2 elements, both free
-    Free --> HeldByProducer: frame_pool_acquire()<br/>(video_enc)
-    HeldByProducer --> Free: PPA failed -><br/>frame_pool_release()
-    HeldByProducer --> Ready: frame_pool_submit()<br/>+ xSemaphoreGive(ready_sem)
-    Ready --> HeldByConsumer: frame_pool_recv()<br/>(detect, takes ready_sem)
-    HeldByConsumer --> Free: frame_pool_release()<br/>after inference
-```
+| Source | When | Cost to the stream |
+| --- | --- | --- |
+| frame dropped by pacing | 5 a second at 25 of 30 fps | none |
+| frame dropped because the encoder is behind | under overload | none, it was lost anyway |
+| frame taken from the stream | only after `DET_MAX_WAIT_MS` (500 ms) without a spare | one frame |
 
-- List mutation is protected by a `portMUX_TYPE` spinlock
-  (`portENTER_CRITICAL_SAFE`), so it is ISR-safe; `frame_pool_submit()` is
-  `IRAM_ATTR` and branches on `xPortInIsrContext()`.
-- `ready_sem` is a counting semaphore with max = `elem_num` (2), initial 0.
-- With 2 elements, the producer can be at most one frame ahead of the detector. When
-  both are held, `frame_pool_acquire()` returns `NULL` and the encode
-  path simply skips detection for that frame — **this is the intended frame-drop
-  mechanism for AI**, and it never stalls video.
+The flag matters: without it a frame would sit in `det_queue` for the whole of an
+inference, holding a capture buffer and going stale.
+
+The last row is the backstop for a camera that delivers no more than `H264_TARGET_FPS`.
+Pacing then drops nothing, and without the fallback detection would stop with nothing in
+the log to say so.
 
 ### 3.2 Detector task
 
 ```mermaid
 sequenceDiagram
     autonumber
-    participant FP as feed pipeline
+    participant CAP as video_cap (core 0)
     participant DT as detect (core 1)
     participant DL as ESP-DL PedestrianDetect
-    participant BSTORE as s_boxes / s_box_mutex
-    participant ENC as video_enc (core 0)
+    participant BST as s_boxes / s_box_mutex
 
     loop forever
-        DT->>FP: frame_pool_recv(portMAX_DELAY)
-        FP-->>DT: element (RGB565 480x270)
-        DT->>DT: build dl::image::img_t<br/>{data, 480, 270, DL_IMAGE_PIX_TYPE_RGB565}
+        DT->>CAP: det_wants_frame = true, block on det_queue
+        CAP-->>DT: a spare frame
+        DT->>DT: yuv420_sample_rgb565() -> 240x270 RGB565
+        DT->>CAP: hal_vcap_release()
         DT->>DL: s_detect->run(img)
-        Note right of DL: ImagePreprocessor resize to 224x224x3<br/>mean {0,0,0} std {1,1,1}<br/>Pico s8 v1 quantised inference<br/>PicoPostprocessor score 0.5, NMS 0.5, top-k 10<br/>strides {8,8,4,4} {16,16,8,8} {32,32,16,16}
-        DL-->>DT: list of dl::detect::result_t (box in 480x270 coords)
-        DT->>BSTORE: store_results() - take mutex, copy up to 10 boxes, give mutex
-        DT->>DT: ESP_LOGI "pedestrians: N" + per-box line
-        DT->>FP: frame_pool_release(element->index)
-        DT->>DT: vTaskDelay(10 ms)
+        Note right of DL: resize to 224x224x3 in software<br/>Pico s8 v1 quantised inference<br/>score 0.5, NMS 0.5, top-k 10
+        DL-->>DT: boxes in 240x270 coordinates
+        DT->>BST: store_results() - up to 5, under the mutex
+        DT->>DT: vTaskDelay(1) - keeps IDLE1 fed
     end
 
-    Note over ENC,BSTORE: asynchronously, on every encoded frame
-    ENC->>BSTORE: osd_draw_boxes_yuv420() - snapshot under mutex
+    Note over CAP,BST: asynchronously, on every frame that is sent
+    CAP->>BST: get_boxes() - snapshot under the mutex
 ```
 
-The box store is a **latest-value register**, not a queue. The encoder always draws the
-most recent completed detection, whatever frame it came from. Boxes therefore lag the
-live image by one inference period (roughly 2–4 frames, see §7).
+The box store is a **latest-value register**, not a queue. Every frame gets the most
+recent completed result until the next one arrives, so at five detections
+a second each result is drawn on about five frames, and is already ~120 ms old when it
+first appears. There is no motion prediction or smoothing.
 
 ### 3.3 Coordinate mapping
 
 ```
-detection space : 480 x 270   (DET_WIDTH  x DET_HEIGHT)
+detection space : 240 x 270   (DET_WIDTH x DET_HEIGHT)
 frame space     : 1920 x 1080 (CAM_WIDTH x CAM_HEIGHT)
 
-OSD_SCALE_X = CAM_WIDTH  / DET_WIDTH  = 4
-OSD_SCALE_Y = CAM_HEIGHT / DET_HEIGHT = 4
+OSD_SCALE_X = 1920 / 240 = 8
+OSD_SCALE_Y = 1080 / 270 = 4
 ```
 
-480x270 is chosen as an exact 1/3 of 1080p and keeps 16:9, so the upscale is a lossless
-integer multiply with no aspect distortion and no letterbox offset to compensate.
-`osd_draw_boxes_yuv420()` clips out-of-range pixels itself, so rounding at the edges is
-harmless.
+Both factors must be exact, so boxes scale back by integers, and even, because the
+sampler steps in whole pixel pairs and whole U/V row pairs. Both are `static_assert`ed.
+The image is deliberately not 16:9: the model squashes whatever it gets to 224x224.
 
 ---
 
@@ -252,7 +215,7 @@ row y   |  C  | Y0  | Y1  |  C  | Y2  | Y3  |  C  | Y4  | Y5  |
           ^ chroma byte: U when (y & 1) == 0, V when (y & 1) == 1
 ```
 
-Address arithmetic (see [osd.c:4-19](main/core/osd.c#L4-L19)):
+Address arithmetic (see [osd.c](main/core/osd.c)):
 
 ```c
 int stride    = width + (width >> 1);
@@ -268,29 +231,41 @@ the odd row) — 4:2:0 subsampling at 12 bits per pixel, hence the 1.5x stride.
 
 ### 4.2 Detector format: little-endian RGB565
 
-The PPA emits **standard little-endian** RGB565 (`cfg.byte_swap = false`). esp-dl's
-default for camera-direct input is `DL_IMAGE_CAP_RGB565_BIG_ENDIAN`, which would
-byte-swap and scramble the colours; the local `pedestrian_detect` component therefore
-constructs the `ImagePreprocessor` without that capability flag
-([pedestrian_detect.cpp:19-23](components/pedestrian_detect/pedestrian_detect.cpp#L19-L23)).
+`yuv420_sample_rgb565()` writes **standard little-endian** RGB565. esp-dl's default for
+camera-direct input is `DL_IMAGE_CAP_RGB565_BIG_ENDIAN`, which would byte-swap and
+scramble the colours, so the local `pedestrian_detect` component constructs its
+`ImagePreprocessor` without that flag
+([pedestrian_detect.cpp](components/pedestrian_detect/pedestrian_detect.cpp)).
 
-### 4.3 PPA conversion parameters
+### 4.3 The sampler
 
-| Field                            | Value                                |
-| -------------------------------- | ------------------------------------ |
-| `in.srm_cm`                    | `PPA_SRM_COLOR_MODE_YUV420`        |
-| `in.pic_w/h`, `in.block_w/h` | 1920 x 1080 (full frame, no crop)    |
-| `in.yuv_range`                 | `PPA_COLOR_RANGE_LIMIT`            |
-| `in.yuv_std`                   | `PPA_COLOR_CONV_STD_RGB_YUV_BT601` |
-| `out.srm_cm`                   | `PPA_SRM_COLOR_MODE_RGB565`        |
-| `out.pic_w/h`                  | 480 x 270,`buffer_size` 259 200 B  |
-| `scale_x`, `scale_y`         | 480/1920 and 270/1080 = 0.25 exactly |
-| `rotation_angle`               | `PPA_SRM_ROTATION_ANGLE_0`         |
-| `byte_swap`                    | `false`                            |
-| `mode`                         | `PPA_TRANS_MODE_BLOCKING`          |
+[yuv_sample.c](main/core/yuv_sample.c) visits every 8th column and every 4th row pair. At
+each point it averages the 2x2 luma block, takes U from the even row and V from the odd
+one, and converts with BT.601 limited-range coefficients, which is what the ISP emits.
 
-Blocking mode means the encode task stalls for the duration of the PPA operation on
-every frame that gets a free feed element.
+It replaced the PPA, which did the same job with bilinear scaling. The reason is time:
+
+| 1080p frame to a detector image | Idle system | Where it runs |
+| --- | --- | --- |
+| PPA, to 480x270 | 69 ms | blocked the encode loop |
+| CPU sampler, to 480x270 | 31 ms | core 1 |
+| **CPU sampler, to 240x270** | **18 ms** | core 1 |
+
+The PPA has to read all 3 MB of the frame through the bus the encoder is competing for.
+The sampler reads only the rows it needs.
+
+Detection quality held up. Both paths were run on the board over the same twelve 1080p
+frames: one street scene as it is, noisy, dark, mirrored, panned, and tiled four times at
+half size.
+
+| | PPA to 480x270 | CPU sampler to 240x270 |
+| --- | --- | --- |
+| people found | 43 | 43, the same ones |
+| mean confidence | 0.824 | 0.812 |
+| mean overlap of the boxes (IoU) | | 0.93 |
+
+The cost shows at the edge of what the model can do: the two least certain of the half-size
+people went from 0.63 to 0.55-0.56, closer to the 0.5 threshold.
 
 ---
 
@@ -303,148 +278,232 @@ sequenceDiagram
     autonumber
     participant ES as ES8311 + I2S0
     participant AU as audio task
-    participant LP as libpeer
+    participant RB as libpeer audio ring
+    participant PT as peer task
     participant BR as browser
-
-    Note over AU: pcm = malloc(320), g711a = malloc(160) once at startup
 
     loop every 20 ms (paced by the blocking read)
         AU->>ES: esp_codec_dev_read(codec, pcm, 320)
         ES-->>AU: 160 int16 samples, mono 8 kHz
-        alt read != ESP_CODEC_DEV_OK
-            AU->>AU: log error, vTaskDelay(100 ms), continue
-        end
-        loop i = 0..159
-            AU->>AU: g711a[i] = linear16_to_g711a(pcm[i])
-        end
-        alt webrtc_is_streaming()
-            AU->>LP: webrtc_send_audio(g711a, 160, 20 ms)
-            LP->>LP: peer_connection_send_audio() under the mutex
-            LP->>BR: RTP PCMA (PT 8), 160 B payload
-            LP-->>AU: lock released inside webrtc_api
-        end
+        AU->>AU: G.711-A encode -> 160 B
+        AU->>RB: webrtc_send_audio() - memcpy, lock-free
+        PT->>RB: drained before video on every pass
+        PT->>BR: RTP PCMA (PT 8), 160 B payload
     end
 ```
 
 - 320 B PCM -> 160 B A-law: exactly one `CONFIG_AUDIO_DURATION` (20 ms) RTP packet. Both
   sides derive from that one macro, so the payload can never disagree with the timestamp
-  step libpeer applies. Matches WebRTC's default
-  PCMA packetisation, so no jitter-buffer reshaping is needed on the browser side.
-- `linear16_to_g711a()` ([task_audio.cpp:17-45](main/task/task_audio.cpp#L17-L45)) is the
-  standard ITU-T G.711 A-law compander: magnitude, 8-segment log search, `^ 0xD5` for
-  positive samples and `^ 0x55` for negative.
-- `cfg.audio_codec = CODEC_PCMA` in [task_webrtc.cpp:78](main/task/task_webrtc.cpp#L78) is
-  what makes the SDP advertise A-law; changing the encoder here means changing that too.
-- The blocking I2S read is the only pacing in this task — there is no `vTaskDelay` on
-  the success path.
+  step libpeer applies.
+- `cfg.audio_codec = CODEC_PCMA` in [task_webrtc.cpp](main/task/task_webrtc.cpp) is what
+  makes the SDP advertise A-law; changing the encoder means changing that too.
+- The blocking I2S read is the only pacing in this task.
+- The peer task drains audio before video. A 1080p IDR is dozens of packets, and draining
+  video first put a whole burst between two audio drains until the audio ring overflowed.
 
-### 5.2 Downlink (browser -> device): not wired
+### 5.2 Downlink (browser -> device)
 
-The codec is opened `ESP_CODEC_DEV_WORK_MODE_BOTH` and both I2S TX and RX channels are
-enabled, so the hardware supports two-way audio. But:
+```mermaid
+sequenceDiagram
+    autonumber
+    participant BR as browser
+    participant PT as peer task
+    participant JB as jitter buffer (StreamBuffer)
+    participant SP as speaker task
+    participant ES as ES8311 DAC
 
-- no inbound audio-track callback is registered on the `PeerConnection`, so received
-  RTP audio is never routed anywhere;
-- nothing drives the speaker: `task_speaker` and its embedded `canon.pcm` were deleted,
-  since the task was never created and the asset cost 625 KB of the app partition.
+    BR->>PT: RTP PCMA
+    PT->>PT: SRTP decrypt, strip the RTP header
+    PT->>JB: speaker_submit_g711a() - never blocks, drops if full
+    SP->>JB: xStreamBufferReceive() - blocks while nobody talks
+    SP->>SP: g711a_decode()
+    SP->>ES: esp_codec_dev_write()
+```
 
-So the hardware could carry return audio, but no code path does.
+`AUDIO_SPK_JITTER_MS` (160 ms) is the whole latency budget for talk-back. Nothing here
+resamples, so however full the buffer sits is how far behind real time the voice comes
+out. `task_speaker` logs overflow once a second rather than dropping in silence.
 
 ---
 
 ## 6. Cache coherency
 
-PSRAM buffers are shared between the CPU and DMA masters (ISP, PPA, H.264), so every
-handoff needs an `esp_cache_msync()` in the right direction. Each one lives with the
-module that owns the buffer, not with the code that happens to touch it:
+PSRAM buffers are shared between the CPU and DMA masters (ISP, H.264), so a handoff the
+CPU took part in needs an `esp_cache_msync()` in the right direction:
 
-| Owner | Buffer | Flags | Why |
+| Owner | Buffer | Direction | Why |
 | --- | --- | --- | --- |
-| [hal_ppa.c](main/hal/hal_ppa.c) | RGB565 feed element | `DIR_M2C` | the PPA (DMA) just wrote it — **invalidate** so the detector's CPU reads see fresh bytes, not stale cache lines |
-| [hal_video_capture.c](main/hal/hal_video_capture.c) | dirtied rows of the YUV420 capture buffer | `DIR_C2M \| UNALIGNED` | the CPU just drew OSD marks — **write back** so the H.264 DMA sees them |
+| CSI driver, in its interrupt | whole capture buffer | `M2C`, before and after the DMA | so the detector's CPU reads see fresh pixels |
+| [hal_video_capture.c](main/hal/hal_video_capture.c) | rows the OSD dirtied | `C2M \| UNALIGNED` | the CPU just drew on them; the encoder reads them next |
+| esp_h264 driver | whole input frame, every encode | `C2M` | the driver does it for every caller, needed or not |
 
 `hal_vcap_publish_rows()` is the reason `core/osd.c` reports row bands instead of doing
 the flush itself: the OSD knows which pixels it wrote, the capture HAL knows the buffer
-geometry and that DMA reads it next, and neither needs the other's knowledge.
+geometry, and neither needs the other's knowledge.
 
-The `UNALIGNED` flag is required because a band's start address and length are multiples
-of the row stride (2 880 B), not of the 128-byte L2 line configured by
-`CONFIG_CACHE_L2_CACHE_LINE_128B`. The feed elements need no such flag: `frame_pool_new()`
-allocates them with `heap_caps_aligned_calloc(align_size = 128, ...)` and 259 200 is
-itself a multiple of 128.
-
-**A frame the CPU never wrote needs no call at all.** With no detections there is
-nothing to publish, which is most of why the OSD stage now measures under 2 ms — see §7
-for the part of that saving the PPA driver takes back.
+**Whole-frame syncs are cheap on this chip.** Syncing a clean 3.1 MB range takes 11 µs,
+and 0.54 ms if the CPU has just written all of it, because the hardware only has to visit
+the 256 KB the cache can hold. Earlier versions of this document blamed a full-frame
+flush for the PPA's cost; measured on its own, the flush is not where the time goes.
 
 ---
 
 ## 7. Rates and timing budget
 
-Measured on target (1 Hz stats line, `per frame:`), not estimated:
+Except where it says otherwise, no radio was running for these numbers.
 
-| Stage | Cost per frame | Note |
+### Over Ethernet
+
+What a viewer of the WHIP server received on 2026-12-25, for a minute, from the default
+build: Raspberry Pi Camera V2, detector on, streaming over the cable with Wi-Fi on standby.
+
+| | |
+| --- | --- |
+| frame rate at the viewer | 24.8 fps |
+| video packets lost | 0 of 12,065 |
+| audio | 49.5 packets a second of 50 |
+| encode, per frame | 39.4 ms, never above 40.7 |
+| inference | 98-105 ms |
+| least DMA-capable RAM free | 27.0 KB |
+
+### With the real camera
+
+Measured on the board on 2026-12-25 with a Raspberry Pi Camera V2 and the detector running.
+The viewer is emulated: libpeer's own ring, packetiser and SRTP, then a UDP `sendto()` that
+loops back inside lwIP.
+
+| | Nobody watching | 2 Mbps to the viewer |
 | --- | --- | --- |
-| PPA downscale for the detector | **~85 ms** | the bottleneck — see below |
-| OSD draw + publish dirtied rows | 0–2 ms | corner marks dirty two thin bands, not the box height |
-| H.264 encode (hardware) | ~40 ms | 1080p, blocking DQBUF |
-| WebRTC send | 0.1 ms typical, 35 ms on an IDR | RTP/SRTP packetisation of a large frame |
-| **Total, feeding every frame** | **~132 ms → 7.5 fps** | |
+| frame rate | 24.9 fps | 24.9 fps |
+| encode loop per frame | 38.7 ms | 39.5 ms |
+| detector runs | 5 a second | 5 a second |
+| inference | 96 ms | 105 ms |
+| least DMA-capable RAM ever free | 32.0 KB | 23.7 KB |
 
-The encode loop is fully serial, so these add up to the frame interval, and with
-`CAP_BUF_COUNT = 3` the capture rate is pinned to it — which is why `cap_drop` stays 0
-and `cap` reads 7–8 rather than the sensor's 30.
+The run with a viewer lasted five and a half minutes: 9814 frames from the camera, 30 a
+second, of which 8154 were encoded and 19 dropped because the encoder was still busy. No
+second fell below 24 fps and nothing failed to encrypt.
 
-### Why the PPA call costs 85 ms
+PSRAM keeps up with the camera under that load. The CSI bridge holds 1024 words of finished
+picture and holds up the ISP from 960. It never had more than 532, and the DMA fetches 512 at
+a time.
 
-Only part of it is the scaling. `ppa_do_scale_rotate_mirror()` unconditionally
-write-backs its **entire input window** before starting the DMA
-(`esp_driver_ppa/src/ppa_srm.c`):
+### Over real Wi-Fi
 
-```c
-uint32_t in_ext_window_len = config->in.pic_w * config->in.block_h * in_pixel_depth / 8;
-esp_cache_msync(in_ext_window, in_ext_window_len,
-                ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_UNALIGNED);
-```
+Tried on 2026-12-25 with the ESP32-C6 freshly flashed (esp_hosted 2.12.6), detector on,
+publishing to a WHIP server. The board keeps up, which it did not before the redesign:
 
-For a 1080p packed-YUV420 source that is 3,110,400 bytes flushed on every call, and
-there is no way to opt out through the public API. It is the same full-frame flush that
-§6 removed from the application path — reintroduced inside the driver.
+| While streaming over Wi-Fi | 2026-08-22 | now (83 s in five runs) |
+| --- | --- | --- |
+| frame rate | 8-9 fps | 24.4-24.8 fps |
+| encode, per frame | 90-120 ms | 39.6 ms, never above 42 |
+| AES errors | not recorded | 0, at least 18.5 KB of DMA RAM free |
 
-**Consequence:** the §6 optimisation only pays off on frames where the PPA is *not*
-called. That is what `DET_FEED_EVERY_N` is for: skipping the call buys back both the
-scaling and the flush. At `N = 3` the loop averages `(132 + 47 + 47) / 3 ≈ 76 ms`, so
-video roughly doubles to ~13 fps while detection settles at ~4/s — well within what the
-detector sustains anyway.
+The radio link did not hold, camera or no camera, so there is no frame rate at a viewer to
+report:
+
+| Measured between the board and its router, camera off | |
+| --- | --- |
+| signal at the board | -37 to -42 dBm, channel 8 |
+| router to board, 10 packets a second | none lost, at any time |
+| board to router | fine for seconds, then silence for up to 30 s |
+| board to PC, 1200-byte packets at 0.24 / 2.4 Mbps | 26-80 % / 87-100 % lost |
+| the same with 802.11ax off | no better |
+| transmit power 20 dBm, then 13 or less | silent 3 s of 36, then 32 s of 36 |
+
+What it is not: the clock of the C6 (within 8 ppm of every router around), its temperature,
+a duplicate address, stale RF calibration, the camera or the detector. What is left is
+either end of the path from board to router. The room is crowded, 26 to 32 networks, and the
+router sat on channel 8, overlapped from both sides by eight networks on 6 and eight on 11.
+But at 5 dBm hardly any of the networks around answered the C6 any more, at distances where
+a healthy transmitter has 40 dB to spare. That points at a weak transmitter on this board.
+
+To tell the two apart: put the board next to the router, or next to a phone's hotspot. If the
+stream is still poor there, it is the board.
+
+### The encoder sets the frame rate, and PSRAM sets the encoder
+
+This and the next section were measured on 2026-12-24, **with a synthetic camera**: 30 fps of
+real 1080p content, with PSRAM written at the sensor's data rate, feeding the real encode, OSD,
+detection and audio code.
+
+| Camera writing | Detector running | H.264 hardware time per 1080p frame |
+| --- | --- | --- |
+| no | no | 32.7 ms |
+| no | yes | 33.6 ms |
+| yes | no | 37.2 ms |
+| **yes** | **yes** | **39.2 ms** (25.5 fps at most) |
+
+The encoder spends its time moving pixels, not computing, so every other user of PSRAM
+slows it down. That is why `H264_TARGET_FPS` is 25 and not 30, and why going faster means
+fewer pixels rather than more CPU.
+
+### Per frame
+
+With a 2 Mbps stream going to the emulated viewer and the detector running:
+
+| Stage | Task | Time per frame |
+| --- | --- | --- |
+| H.264 hardware | | 39.7 ms |
+| driver, rate control, cache syncs around it | `video_enc` | 0.4 ms |
+| copy into the video ring | `video_enc` | 0.2 ms |
+| **encode loop, total** | `video_enc` | **40.3 ms** -> 24-25 fps |
+| draw boxes, publish the rows | `video_cap`, in parallel | 1.1 ms |
+| packetise, encrypt, send | `peer` | 7.7 ms |
+
+The encode task uses 2 % of core 0, and core 0 as a whole is more than half idle. There is
+no CPU time left to save in this loop: what remains is the encoder itself.
+
+The same camera and viewer on the firmware as it was before the redesign:
+
+| | Before | Now |
+| --- | --- | --- |
+| frame rate, nobody watching | 11.8 fps | 24.7 fps |
+| encode loop per frame, nobody watching | 65.9 ms | 39.8 ms |
+| detector runs, nobody watching | 4.0 a second | 5.6 a second |
+| frame rate, viewer attached | 4.6 fps | 24.0 fps |
+| encode loop per frame, viewer attached | 237 ms | 40.3 ms |
+| detector runs, viewer attached | 1.1 a second | 5.6 a second |
+| least DMA-capable RAM ever free, viewer attached | 12 bytes | 20.8 KB |
+| AES allocation failures in one 30 s run | 1655 | 0 |
+
+With DMA RAM exhausted the old firmware failed to encrypt about nine packets in ten and
+spent most of its time printing the errors, so its 4.6 fps says more about running out of
+memory than about the pipeline. The rows without a viewer compare the two designs more
+fairly: the old one was paced at 12 fps, and a 65.9 ms loop could not have passed 15.
+
+The synthetic camera ran at 30.6 fps. A 30 fps sensor leaves five spare frames a second for
+the detector, not 5.6.
 
 ### Other rates
 
 | Stage | Rate |
 | --- | --- |
-| Sensor capture | 30 fps available; consumed at the encode-loop rate |
-| ESP-DL inference | **~96–107 ms** measured (`inference avg`), i.e. ~10/s ceiling |
-| Audio | 50 packets/s, 20 ms each |
-| `peer_connection_loop()` | polled every 1 ms |
-| `peer_signaling_loop()` | polled every 10 ms |
+| Sensor capture | 30 fps, paced to 25 |
+| Detection | 5 a second, from paced-out frames |
+| ESP-DL inference | 96-110 ms, plus 18 ms to sample the frame |
+| Audio | 50 packets/s each way, 20 ms each |
+| `peer_connection_loop()` | every 1 ms while connecting, every 5 ms once connected |
+| `peer_signaling_loop()` | every 10 ms |
 | Stats log | 1 Hz |
 
-Inference measures 96–107 ms, above the ~67 ms the component README quotes for
-`pico_s8_v1_p4` — that figure is for a different input path, and this one still runs
-esp-dl's resize in software. It also drifts upward (to ~107 ms) while WebRTC is
-handshaking: the detector owns core 1 but still shares PSRAM bandwidth with core 0.
+libpeer clocks its ICE retransmissions by loop iterations, not by time, which is why the
+peer loop must not be slowed down before the connection is up.
 
-**Boxes lag the picture.** The box store is a latest-value register, so the encoder
-draws the most recent completed detection whatever frame it came from. There is no
-motion prediction or smoothing.
+### RTP timestamps
 
-There is **no frame pacing** — the encode task runs as fast as `cap_queue` delivers.
+Video packets are stamped from the clock: `patches/sepfy__libpeer.patch` sets the
+timestamp once per frame from the current time. libpeer originally advanced it by a fixed
+`90000 / fps` per frame, which declares a frame rate instead of measuring one. If only
+60 % of the declared frames get through, that timeline runs at 0.6x real time, the
+receiver's jitter buffer never drains, and it asks for keyframes without end. With clock
+timestamps a shortfall is only a lower frame rate.
 
-RTP timestamping is tied to the same number: libpeer steps the video timestamp by
-`90000 / CONFIG_CODEC_H264_FPS`, and that macro is defined once in
-[main/core/libpeer_config.h](main/core/libpeer_config.h) and force-included into the
-libpeer component, so it cannot drift from `H264_TARGET_FPS`. Audio is the same story:
-`CONFIG_AUDIO_DURATION` drives both libpeer's audio timestamp step and the app's
-`AUDIO_READ_BYTES`.
+Audio still steps by `CONFIG_AUDIO_DURATION`, which is correct there: the codec's own
+8 kHz clock paces it exactly.
+
+The two count from unrelated origins. An RTCP sender report per track and second says which
+moment a timestamp stands for, so that a receiver can line them up.
 
 ---
 
@@ -452,41 +511,48 @@ libpeer component, so it cannot drift from `H264_TARGET_FPS`. Audio is the same 
 
 ```mermaid
 graph TD
-    A["Sensor 30 fps"] --> B{"cap_queue full?<br/>(len 2)"}
-    B -- yes --> C["stat_cap_drop++<br/>buffer NOT re-queued"]
-    B -- no --> D["video_enc picks up frame"]
-    D --> E{"free feed element?<br/>(2 total)"}
-    E -- no --> F["skip detection<br/>frame still encoded"]
-    E -- yes --> G["PPA -> detector"]
-    D --> H["H.264 encode (always)"]
-    H --> I{"eState == COMPLETED?"}
-    I -- no --> J["frame discarded silently"]
-    I -- yes --> K{"lock within 2 ms?"}
-    K -- no --> L["stat_send_fail++<br/>frame discarded"]
-    K -- yes --> M["peer_connection_send_video()"]
-    M --> N{"returns negative?"}
-    N -- yes --> L
-    N -- no --> O["stat_send_ok++"]
+    A["Sensor frame, 30 fps"] --> B{"on the 25 fps grid?"}
+    B -- no --> S["pace_drop++<br/>spare frame"]
+    B -- yes --> C{"cap_queue full?"}
+    C -- yes --> D["cap_drop++<br/>spare frame"]
+    C -- no --> E["draw boxes, H.264 encode"]
+    S --> F{"detector waiting?"}
+    D --> F
+    F -- yes --> G["detector samples it"]
+    F -- no --> H["back to the driver"]
+    E --> I{"peer connected?"}
+    I -- no --> J["discarded silently"]
+    I -- yes --> K{"room in the video ring?"}
+    K -- no --> L["send_fail++"]
+    K -- yes --> M["send_ok++"]
 ```
 
-| Drop point                           | Counter            | Effect                                                   |
-| ------------------------------------ | ------------------ | -------------------------------------------------------- |
-| `cap_queue` full                   | `stat_cap_drop`  | frame dropped; the buffer goes straight back to the driver |
-| not this frame's turn (`DET_FEED_EVERY_N`) | *(none)* | detection skipped deliberately, to buy back frame rate |
-| no free feed element                 | *(none)*         | detection skipped for that frame; video unaffected       |
-| PPA failure                          | *(none)*         | element returned unused, detection skipped               |
-| PC not`COMPLETED`                  | *(none)*         | encoded frame discarded before send                      |
-| `webrtc_send_video` 2 ms timeout   | `stat_send_fail` | encoded frame discarded                                  |
-| `peer_connection_send_video() < 0` | `stat_send_fail` | frame rejected by libpeer (ring buffer full)             |
+| Drop point | Counter | Effect |
+| --- | --- | --- |
+| not on the pacing grid | `pace_drop` | expected: ~5.6/s at 25 fps |
+| `cap_queue` full | `cap_drop` | the encoder is behind; a real loss of frame rate |
+| peer not connected | *(none)* | encoded frame discarded before the ring |
+| video ring full | `send_fail` | the network is not draining; the frame is lost |
+| network queue full for 50 ms, or no network | `cannot send, dropping packets` in the log, once | packets are dropped until one gets through again |
+| lost on the way | *(none)* | sent again when the receiver asks (NACK), if it is among the last 512 video packets |
 
 The 1 Hz stats line is the observability surface for all of this:
 
 ```
-video: 1000ms: cap=30 cap_drop=0 enc=30 send_ok=30 send_fail=0 bitrate=980kbps q_cap=0
+video: 1000ms: cap=25 pace_drop=6 cap_drop=0 enc=25 send_ok=25 send_fail=0 bitrate=1959kbps q_cap=1 dma_ram=23429/22016
+video:   per frame: wait=0.8ms enc=40.1ms send=0.2ms busy=40.3ms (osd=1.1ms, in parallel)
 ```
 
-`q_cap` climbing towards 2 and `cap_drop` becoming non-zero means the encode task cannot
-keep up with the sensor — usually because the PPA + OSD + encode chain exceeds 33 ms.
+How to read it:
+
+- `busy` is the encode loop's time per frame. Above 40 ms it cannot hold 25 fps, and
+  `cap_drop` starts climbing. `osd` is not in it: the capture task draws in parallel.
+- `wait` is time blocked with nothing to encode. Large means the camera is the limit;
+  near zero means the encoder is.
+- `enc` is wall-clock. If it grows while a browser is attached, something is either taking
+  PSRAM bandwidth or keeping core 0 from the encode task when the hardware finishes.
+- `dma_ram` is free / largest block of the internal RAM that DMA can reach. SDIO, AES and
+  SHA all need it, and fail quietly when it runs out.
 
 ---
 
@@ -538,25 +604,13 @@ accordingly (`CONFIG_DATA_BUFFER_SIZE`, 1 KB).
 
 ## 10. Data-flow notes
 
-The defects previously listed here are fixed. What is left is behaviour worth knowing
-when reading the numbers:
+1. **Two resizes per detection.** The sampler reduces 1920x1080 to 240x270, then esp-dl's
+   `ImagePreprocessor` resizes that to the model's 224x224 in software.
 
-1. **Boxes lag the picture.** The box store is a latest-value register, not a queue:
-   the encoder always draws the most recent completed detection, whatever frame it came
-   from. At ~13 inferences/s against 30 fps capture, a given box set is drawn onto 2-3
-   consecutive encoded frames. There is no motion prediction or smoothing.
+2. **Bits per frame fell when the frame rate rose.** `H264_BITRATE` is still 2 Mbps, so at
+   25 fps each frame gets half the bits it did at 12. If fast motion looks soft and the
+   link has room, raise the bitrate before touching anything else.
 
-2. **Two PPA passes per detection.** `hal_ppa_yuv420_to_rgb565()` scales 1920x1080 to
-   480x270, then esp-dl's `ImagePreprocessor` resizes that to the model's 224x224. The
-   second pass currently runs in software — see
-   [ARCHITECTURE.md §10](ARCHITECTURE.md#10-known-gaps) for why enabling
-   `DL_IMAGE_CAP_PPA` is a measurement, not a given.
-
-3. **Stats counters are non-atomic across tasks.** `stat_cap` / `stat_cap_drop` are
-   incremented from `video_cap`, the rest from `video_enc`, and `camera` reads and
-   zeroes all of them without synchronisation. Fine for diagnostics; the numbers can be
-   off by one and a reset can race with an increment.
-
-4. **RTP timestamps assume 30 fps.** The patched libpeer uses
-   `timestamp_increment = 90000 / CONFIG_CODEC_H264_FPS` with `CONFIG_CODEC_H264_FPS 30`.
-   If the real encode rate drifts away from 30 fps, playback timing drifts with it.
+3. **Stats counters are non-atomic across tasks.** `video_cap` and `video_enc` increment
+   them, and `camera` reads and zeroes all of them without synchronisation. Fine for
+   diagnostics; the numbers can be off by one.
