@@ -23,6 +23,7 @@ fi
 declare -A TARGETS=(
   [sepfy__libpeer.patch]="sepfy__libpeer"
   [sepfy__srtp.patch]="sepfy__srtp"
+  [espressif__esp_video.patch]="espressif__esp_video"
 )
 
 rc=0

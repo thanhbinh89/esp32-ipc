@@ -1,0 +1,14 @@
+--- a/src/device/esp_video_isp_device.c
++++ b/src/device/esp_video_isp_device.c
+@@ -41,7 +41,10 @@
+ 
+ /* AEG-1489 */
+ #define ISP_CLK_SRC                 ISP_CLK_SRC_DEFAULT
+-#define ISP_CLK_FREQ_HZ             (80 * 1000 * 1000)
++/* All of the clock source, as esp_video 2.3.0 does as well. The IMX219 sends the pixels of a line at
++ * 182 million per second. At 80 MHz, or at 120, the ISP's input buffer overflows on the first frame
++ * and the ISP hangs until the stream is restarted. */
++#define ISP_CLK_FREQ_HZ             (160 * 1000 * 1000)
+ 
+ #define ISP_BRIGHTNESS_DEFAULT      0
+ #define ISP_CONTRAST_DEFAULT        128
