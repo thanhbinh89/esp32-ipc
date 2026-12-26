@@ -799,6 +799,16 @@ fixes live as patch files applied by `./patches/apply.sh` (idempotent):
     kind. Gathering uses one socket for every server, and taking the STUN server's answer
     for the TURN server's used to lose the relay candidate. Sends an ICE check every 2.5 s
     and counts the answers as signs of life; `peer_connection_network_changed()` asks at once.
+  - `stun.c` / `stun.h`: every length in a received STUN message is bounded by how many bytes
+    actually arrived before it is used, so an oversized or lying attribute can no longer read or
+    write past `StunMessage`. A crafted 1300-byte packet used to overflow its 256-byte `buf` on
+    the peer task's stack — remotely, from anyone who can send a UDP datagram to the media port,
+    before any handshake, overwriting the return address; found by review and reproduced on the
+    board (the device panicked with the attacker's bytes in `MEPC`/`RA`). `agent_recv()` drops a
+    datagram larger than that buffer, and `peer_connection.c` hands each datagram to mbedTLS only
+    once so an undecryptable one cannot be replayed into a stall. The reserved byte of a
+    mapped-address attribute and the 0-3 padding bytes of every attribute are now zeroed, so a
+    reply carries no uninitialised stack (pre-existing, found with valgrind while hardening this).
   - `socket.c`: waits up to 50 ms for room when the network queue is full, instead of
     dropping the rest of a keyframe; once that fails, drops at once until something gets
     through again.

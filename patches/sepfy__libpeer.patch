@@ -33,7 +33,7 @@
  
  void agent_clear_candidates(Agent* agent) {
    agent->local_candidates_count = 0;
-@@ -98,15 +98,58 @@ static int agent_socket_recv(Agent* agent, Address* addr, uint8_t* buf, int len)
+@@ -98,15 +98,59 @@ static int agent_socket_recv(Agent* agent, Address* addr, uint8_t* buf, int len)
    return ret;
  }
  
@@ -84,6 +84,7 @@
 -  return ret;
 +
 +    if (ret > 0) {
++      msg->size = ret;
 +      stun_parse_msg_buf(msg);
 +      if (msg->stunclass == expect_class && msg->stunmethod == expect_method) {
 +        return ret;
@@ -100,7 +101,7 @@
  }
  
  static int agent_socket_send(Agent* agent, Address* addr, const uint8_t* buf, int len) {
-@@ -163,13 +206,13 @@ static int agent_create_stun_addr(Agent* agent, Address* serv_addr) {
+@@ -163,13 +207,13 @@ static int agent_create_stun_addr(Agent* agent, Address* serv_addr) {
      return ret;
    }
  
@@ -116,7 +117,7 @@
    memcpy(&bind_addr, &recv_msg.mapped_addr, sizeof(Address));
    IceCandidate* ice_candidate = agent->local_candidates + agent->local_candidates_count++;
    ice_candidate_create(ice_candidate, agent->local_candidates_count, ICE_CANDIDATE_TYPE_SRFLX, &bind_addr);
-@@ -194,26 +237,21 @@ static int agent_create_turn_addr(Agent* agent, Address* serv_addr, const char*
+@@ -194,26 +238,21 @@ static int agent_create_turn_addr(Agent* agent, Address* serv_addr, const char*
      return -1;
    }
  
@@ -154,7 +155,7 @@
  
    ret = agent_socket_send(agent, serv_addr, send_msg.buf, send_msg.size);
    if (ret < 0) {
-@@ -221,13 +259,15 @@ static int agent_create_turn_addr(Agent* agent, Address* serv_addr, const char*
+@@ -221,13 +260,15 @@ static int agent_create_turn_addr(Agent* agent, Address* serv_addr, const char*
      return -1;
    }
  
@@ -172,7 +173,7 @@
    memcpy(&turn_addr, &recv_msg.relayed_addr, sizeof(Address));
    IceCandidate* ice_candidate = agent->local_candidates + agent->local_candidates_count++;
    ice_candidate_create(ice_candidate, agent->local_candidates_count, ICE_CANDIDATE_TYPE_RELAY, &turn_addr);
-@@ -235,6 +275,7 @@ static int agent_create_turn_addr(Agent* agent, Address* serv_addr, const char*
+@@ -235,6 +276,7 @@ static int agent_create_turn_addr(Agent* agent, Address* serv_addr, const char*
  }
  
  void agent_gather_candidate(Agent* agent, const char* urls, const char* username, const char* credential) {
@@ -180,7 +181,7 @@
    char* pos;
    int port;
    char hostname[64];
-@@ -245,7 +286,9 @@ void agent_gather_candidate(Agent* agent, const char* urls, const char* username
+@@ -245,7 +287,9 @@ void agent_gather_candidate(Agent* agent, const char* urls, const char* username
    memset(hostname, 0, sizeof(hostname));
  
    if (urls == NULL) {
@@ -190,7 +191,7 @@
      return;
    }
  
-@@ -269,14 +312,17 @@ void agent_gather_candidate(Agent* agent, const char* urls, const char* username
+@@ -269,14 +313,17 @@ void agent_gather_candidate(Agent* agent, const char* urls, const char* username
        LOGI("Resolved stun/turn server %s:%d", addr_string, port);
  
        if (strncmp(urls, "stun:", 5) == 0) {
@@ -210,7 +211,7 @@
  }
  
  void agent_get_local_description(Agent* agent, char* description, int length) {
-@@ -338,6 +384,15 @@ static void agent_create_binding_request(Agent* agent, StunMessage* msg) {
+@@ -338,6 +385,15 @@ static void agent_create_binding_request(Agent* agent, StunMessage* msg) {
    stun_msg_finish(msg, STUN_CREDENTIAL_SHORT_TERM, agent->remote_upwd, strlen(agent->remote_upwd));
  }
  
@@ -226,7 +227,7 @@
  void agent_process_stun_request(Agent* agent, StunMessage* stun_msg, Address* addr) {
    StunMessage msg;
    StunHeader* header;
-@@ -361,6 +416,9 @@ void agent_process_stun_response(Agent* agent, StunMessage* stun_msg) {
+@@ -361,6 +417,9 @@ void agent_process_stun_response(Agent* agent, StunMessage* stun_msg) {
      case STUN_METHOD_BINDING:
        if (stun_msg_is_valid(stun_msg->buf, stun_msg->size, agent->remote_upwd) == 0) {
          agent->nominated_pair->state = ICE_CANDIDATE_STATE_SUCCEEDED;
@@ -236,7 +237,18 @@
        }
        break;
      default:
-@@ -414,7 +472,8 @@ void agent_set_remote_description(Agent* agent, char* description) {
+@@ -373,6 +432,10 @@ int agent_recv(Agent* agent, uint8_t* buf, int len) {
+   StunMessage stun_msg;
+   Address addr;
+   if ((ret = agent_socket_recv(agent, &addr, buf, len)) > 0 && stun_probe(buf, len) == 0) {
++    /* An ICE check has 100 bytes or so. */
++    if (ret > (int)sizeof(stun_msg.buf)) {
++      return 0;
++    }
+     memcpy(stun_msg.buf, buf, ret);
+     stun_msg.size = ret;
+     stun_parse_msg_buf(&stun_msg);
+@@ -414,7 +477,8 @@ void agent_set_remote_description(Agent* agent, char* description) {
        strncpy(agent->remote_upwd, line_start + strlen("a=ice-pwd:"), line_end - line_start - strlen("a=ice-pwd:"));
  
      } else if (strncmp(line_start, "a=candidate:", strlen("a=candidate:")) == 0) {
@@ -602,7 +614,7 @@
  struct PeerConnection {
    PeerConfiguration config;
    PeerConnectionState state;
-@@ -51,17 +66,84 @@ struct PeerConnection {
+@@ -51,35 +66,106 @@ struct PeerConnection {
  
    uint32_t remote_assrc;
    uint32_t remote_vssrc;
@@ -689,8 +701,15 @@
    DtlsSrtp* dtls_srtp = (DtlsSrtp*)ctx;
    PeerConnection* pc = (PeerConnection*)dtls_srtp->user_data;
  
-@@ -70,16 +152,16 @@ static int peer_connection_dtls_srtp_recv(void* ctx, unsigned char* buf, size_t
-     return pc->agent_ret;
+   if (pc->agent_ret > 0 && pc->agent_ret <= len) {
+-    memcpy(buf, pc->agent_buf, pc->agent_ret);
+-    return pc->agent_ret;
++    /* Once only: mbedTLS drops what it cannot decrypt and asks for the next packet. When
++       that was the same one again, a single forged packet kept it busy for a second. */
++    ret = pc->agent_ret;
++    memcpy(buf, pc->agent_buf, ret);
++    pc->agent_ret = 0;
++    return ret;
    }
  
 -  while (recv_max < CONFIG_TLS_READ_TIMEOUT && pc->state == PEER_CONNECTION_CONNECTED) {
@@ -714,7 +733,7 @@
  }
  
  static int peer_connection_dtls_srtp_send(void* ctx, const uint8_t* buf, size_t len) {
-@@ -113,6 +195,13 @@ static void peer_connection_incoming_rtcp(PeerConnection* pc, uint8_t* buf, size
+@@ -113,6 +199,13 @@ static void peer_connection_incoming_rtcp(PeerConnection* pc, uint8_t* buf, size
  #endif
          }
          break;
@@ -728,7 +747,7 @@
        case RTCP_PSFB: {
          int fmt = rtcp_header->rc;
          LOGD("RTCP_PSFB %d", fmt);
-@@ -159,7 +248,27 @@ void* peer_connection_get_sctp(PeerConnection* pc) {
+@@ -159,7 +252,27 @@ void* peer_connection_get_sctp(PeerConnection* pc) {
  }
  
  PeerConnection* peer_connection_create(PeerConfiguration* config) {
@@ -756,7 +775,7 @@
    if (!pc) {
      return NULL;
    }
-@@ -174,6 +283,9 @@ PeerConnection* peer_connection_create(PeerConfiguration* config) {
+@@ -174,6 +287,9 @@ PeerConnection* peer_connection_create(PeerConfiguration* config) {
  #if (CONFIG_DATA_BUFFER_SIZE) > 0
      LOGI("Datachannel allocates heap size: %d", CONFIG_DATA_BUFFER_SIZE);
      pc->data_rb = buffer_new(CONFIG_DATA_BUFFER_SIZE);
@@ -766,7 +785,7 @@
  #endif
    }
  
-@@ -181,6 +293,9 @@ PeerConnection* peer_connection_create(PeerConfiguration* config) {
+@@ -181,6 +297,9 @@ PeerConnection* peer_connection_create(PeerConfiguration* config) {
  #if (CONFIG_AUDIO_BUFFER_SIZE) > 0
      LOGI("Audio allocates heap size: %d", CONFIG_AUDIO_BUFFER_SIZE);
      pc->audio_rb = buffer_new(CONFIG_AUDIO_BUFFER_SIZE);
@@ -776,7 +795,7 @@
  #endif
  
      rtp_encoder_init(&pc->artp_encoder, pc->config.audio_codec,
-@@ -194,6 +309,14 @@ PeerConnection* peer_connection_create(PeerConfiguration* config) {
+@@ -194,6 +313,14 @@ PeerConnection* peer_connection_create(PeerConfiguration* config) {
  #if (CONFIG_VIDEO_BUFFER_SIZE) > 0
      LOGI("Video allocates heap size: %d", CONFIG_VIDEO_BUFFER_SIZE);
      pc->video_rb = buffer_new(CONFIG_VIDEO_BUFFER_SIZE);
@@ -791,7 +810,7 @@
  #endif
      rtp_encoder_init(&pc->vrtp_encoder, pc->config.video_codec,
                       peer_connection_outgoing_rtp_packet, (void*)pc);
-@@ -213,6 +336,7 @@ void peer_connection_destroy(PeerConnection* pc) {
+@@ -213,6 +340,7 @@ void peer_connection_destroy(PeerConnection* pc) {
      buffer_free(pc->data_rb);
      buffer_free(pc->audio_rb);
      buffer_free(pc->video_rb);
@@ -799,7 +818,7 @@
  
      free(pc);
      pc = NULL;
-@@ -322,13 +446,24 @@ static char* peer_connection_dtls_role_setup_value(DtlsSrtpRole d) {
+@@ -322,13 +450,24 @@ static char* peer_connection_dtls_role_setup_value(DtlsSrtpRole d) {
  
  static void peer_connection_state_new(PeerConnection* pc, DtlsSrtpRole role, int isOfferer) {
    char* description = (char*)pc->temp_buf;
@@ -825,7 +844,7 @@
  
    pc->sctp.connected = 0;
  
-@@ -339,15 +474,22 @@ static void peer_connection_state_new(PeerConnection* pc, DtlsSrtpRole role, int
+@@ -339,15 +478,22 @@ static void peer_connection_state_new(PeerConnection* pc, DtlsSrtpRole role, int
      pc->agent.mode = AGENT_MODE_CONTROLLED;
    }
  
@@ -849,7 +868,7 @@
  
    memset(&pc->local_sdp, 0, sizeof(pc->local_sdp));
    // TODO: check if we have video or audio codecs
-@@ -398,9 +540,14 @@ static void peer_connection_state_new(PeerConnection* pc, DtlsSrtpRole role, int
+@@ -398,9 +544,14 @@ static void peer_connection_state_new(PeerConnection* pc, DtlsSrtpRole role, int
    }
  
    pc->b_local_description_created = 1;
@@ -864,7 +883,7 @@
    }
  }
  
-@@ -415,20 +562,24 @@ int peer_connection_loop(PeerConnection* pc) {
+@@ -415,20 +566,24 @@ int peer_connection_loop(PeerConnection* pc) {
      case PEER_CONNECTION_NEW:
  
        if (!pc->b_local_description_created) {
@@ -890,7 +909,7 @@
        if (dtls_srtp_handshake(&pc->dtls_srtp, NULL) == 0) {
          LOGD("DTLS-SRTP handshake done");
  
-@@ -443,19 +594,26 @@ int peer_connection_loop(PeerConnection* pc) {
+@@ -443,19 +598,26 @@ int peer_connection_loop(PeerConnection* pc) {
        break;
      case PEER_CONNECTION_COMPLETED:
  
@@ -927,7 +946,7 @@
        }
  #endif
  
-@@ -470,13 +628,18 @@ int peer_connection_loop(PeerConnection* pc) {
+@@ -470,13 +632,18 @@ int peer_connection_loop(PeerConnection* pc) {
        }
  #endif
  
@@ -949,7 +968,7 @@
  
          } else if (dtls_srtp_probe(pc->agent_buf)) {
            int ret = dtls_srtp_read(&pc->dtls_srtp, pc->temp_buf, sizeof(pc->temp_buf));
-@@ -489,13 +652,13 @@ int peer_connection_loop(PeerConnection* pc) {
+@@ -489,25 +656,21 @@ int peer_connection_loop(PeerConnection* pc) {
          } else if (rtp_packet_validate(pc->agent_buf, pc->agent_ret)) {
            LOGD("Got RTP packet");
  
@@ -970,7 +989,8 @@
            }
  
          } else {
-@@ -503,11 +666,7 @@ int peer_connection_loop(PeerConnection* pc) {
+-          LOGW("Unknown data");
++          LOGD("Unknown data");
          }
        }
  
@@ -983,7 +1003,7 @@
        break;
      case PEER_CONNECTION_FAILED:
        break;
-@@ -522,6 +681,15 @@ int peer_connection_loop(PeerConnection* pc) {
+@@ -522,6 +685,15 @@ int peer_connection_loop(PeerConnection* pc) {
    return 0;
  }
  
@@ -999,7 +1019,7 @@
  void peer_connection_set_remote_description(PeerConnection* pc, const char* sdp_text) {
    char* start = (char*)sdp_text;
    char* line = NULL;
-@@ -532,6 +700,8 @@ void peer_connection_set_remote_description(PeerConnection* pc, const char* sdp_
+@@ -532,6 +704,8 @@ void peer_connection_set_remote_description(PeerConnection* pc, const char* sdp_
    int is_update = 0;
    Agent* agent = &pc->agent;
  
@@ -1008,7 +1028,7 @@
    while ((line = strstr(start, "\r\n"))) {
      line = strstr(start, "\r\n");
      strncpy(buf, start, line - start);
-@@ -564,8 +734,10 @@ void peer_connection_set_remote_description(PeerConnection* pc, const char* sdp_
+@@ -564,8 +738,10 @@ void peer_connection_set_remote_description(PeerConnection* pc, const char* sdp_
  
      start = line + 2;
    }
@@ -1019,7 +1039,7 @@
      return;
    }
  
-@@ -646,10 +818,13 @@ char* peer_connection_lookup_sid_label(PeerConnection* pc, uint16_t sid) {
+@@ -646,10 +822,13 @@ char* peer_connection_lookup_sid_label(PeerConnection* pc, uint16_t sid) {
  
  int peer_connection_add_ice_candidate(PeerConnection* pc, char* candidate) {
    Agent* agent = &pc->agent;
@@ -1557,4 +1577,215 @@
 +      return -1;
      }
    }
+ 
+--- a/src/stun.c
++++ b/src/stun.c
+@@ -7,6 +7,9 @@
+ #include "stun.h"
+ #include "utils.h"
+ 
++/* MESSAGE-INTEGRITY and FINGERPRINT, which close every message. */
++#define STUN_CLOSING_SIZE (24 + 8)
++
+ uint32_t CRC32_TABLE[256] = {
+     0x00000000, 0x77073096, 0xee0e612c, 0x990951ba, 0x076dc419, 0x706af48f, 0xe963a535,
+     0x9e6495a3, 0x0edb8832, 0x79dcb8a4, 0xe0d5e91e, 0x97d2d988, 0x09b64c2b, 0x7eb17cbd,
+@@ -60,6 +63,7 @@ void stun_msg_create(StunMessage* msg, uint16_t type) {
+ int stun_set_mapped_address(char* value, uint8_t* mask, Address* addr) {
+   int ret, i;
+   char addr_string[ADDRSTRLEN];
++  value[0] = 0;  // reserved, RFC 8489; never written before, so a stack byte went out here
+   uint8_t* family = (uint8_t*)(value + 1);
+   uint16_t* port = (uint16_t*)(value + 2);
+   uint32_t* val32 = (uint32_t*)(value + 4);
+@@ -92,7 +96,19 @@ int stun_set_mapped_address(char* value, uint8_t* mask, Address* addr) {
+   return ret;
+ }
+ 
+-void stun_get_mapped_address(char* value, uint8_t* mask, Address* addr) {
++/* Keeps a text attribute for later. One that does not fit is left empty. */
++static void stun_keep_text(char* field, size_t size, const char* value, size_t length) {
++  memset(field, 0, size);
++  if (length < size) {
++    memcpy(field, value, length);
++  }
++}
++
++void stun_get_mapped_address(char* value, int length, uint8_t* mask, Address* addr) {
++  if (length < 8 || (value[1] == STUN_FAMILY_IPV6 && length < 20)) {
++    return;
++  }
++
+   int i;
+   char addr_string[ADDRSTRLEN];
+   uint32_t* addr32 = (uint32_t*)&addr->sin.sin_addr;
+@@ -150,53 +166,55 @@ void stun_parse_msg_buf(StunMessage* msg) {
+     msg->stunmethod = STUN_METHOD_BINDING;
+   }
+ 
+-  while (pos < length) {
++  /* Whoever reaches our port can send this, and nothing vouches for it yet. So whatever
++     lengths it claims, read only what has arrived and write only what fits. */
++  if (length > (int)msg->size) {
++    length = msg->size;
++  }
++
++  while (pos + (int)sizeof(StunAttribute) <= length) {
+     StunAttribute* attr = (StunAttribute*)(msg->buf + pos);
++    int attr_length = ntohs(attr->length);
++    if (pos + (int)sizeof(StunAttribute) + attr_length > length) {
++      break;
++    }
+     memset(mask, 0, sizeof(mask));
+     // LOGD("Attribute Type: 0x%04x", ntohs(attr->type));
+     // LOGD("Attribute Length: %d", ntohs(attr->length));
+ 
+     switch (ntohs(attr->type)) {
+       case STUN_ATTR_TYPE_MAPPED_ADDRESS:
+-        stun_get_mapped_address(attr->value, mask, &msg->mapped_addr);
++        stun_get_mapped_address(attr->value, attr_length, mask, &msg->mapped_addr);
+         break;
+       case STUN_ATTR_TYPE_USERNAME:
+-        memset(msg->username, 0, sizeof(msg->username));
+-        memcpy(msg->username, attr->value, ntohs(attr->length));
++        stun_keep_text(msg->username, sizeof(msg->username), attr->value, attr_length);
+         // LOGD("length = %d, Username %s", ntohs(attr->length), msg->username);
+         break;
+       case STUN_ATTR_TYPE_MESSAGE_INTEGRITY:
+-        memcpy(msg->message_integrity, attr->value, ntohs(attr->length));
+-
+-        char message_integrity_hex[41];
+-
+-        for (int i = 0; i < 20; i++) {
+-          sprintf(message_integrity_hex + 2 * i, "%02x", (uint8_t)msg->message_integrity[i]);
++        if (attr_length == sizeof(msg->message_integrity)) {
++          memcpy(msg->message_integrity, attr->value, attr_length);
+         }
+-
+         break;
+       case STUN_ATTR_TYPE_LIFETIME:
+         break;
+       case STUN_ATTR_TYPE_REALM:
+-        memset(msg->realm, 0, sizeof(msg->realm));
+-        memcpy(msg->realm, attr->value, ntohs(attr->length));
++        stun_keep_text(msg->realm, sizeof(msg->realm), attr->value, attr_length);
+         LOGD("Realm %s", msg->realm);
+         break;
+       case STUN_ATTR_TYPE_NONCE:
+-        memset(msg->nonce, 0, sizeof(msg->nonce));
+-        memcpy(msg->nonce, attr->value, ntohs(attr->length));
++        stun_keep_text(msg->nonce, sizeof(msg->nonce), attr->value, attr_length);
+         LOGD("Nonce %s", msg->nonce);
+         break;
+       case STUN_ATTR_TYPE_XOR_RELAYED_ADDRESS:
+         *((uint32_t*)mask) = htonl(MAGIC_COOKIE);
+         memcpy(mask + 4, header->transaction_id, sizeof(header->transaction_id));
+         LOGD("XOR Relayed Address");
+-        stun_get_mapped_address(attr->value, mask, &msg->relayed_addr);
++        stun_get_mapped_address(attr->value, attr_length, mask, &msg->relayed_addr);
+         break;
+       case STUN_ATTR_TYPE_XOR_MAPPED_ADDRESS:
+         *((uint32_t*)mask) = htonl(MAGIC_COOKIE);
+         memcpy(mask + 4, header->transaction_id, sizeof(header->transaction_id));
+-        stun_get_mapped_address(attr->value, mask, &msg->mapped_addr);
++        stun_get_mapped_address(attr->value, attr_length, mask, &msg->mapped_addr);
+         break;
+       case STUN_ATTR_TYPE_PRIORITY:
+         break;
+@@ -204,7 +222,9 @@ void stun_parse_msg_buf(StunMessage* msg) {
+         // LOGD("Use Candidate");
+         break;
+       case STUN_ATTR_TYPE_FINGERPRINT:
+-        memcpy(&msg->fingerprint, attr->value, ntohs(attr->length));
++        if (attr_length == sizeof(msg->fingerprint)) {
++          memcpy(&msg->fingerprint, attr->value, attr_length);
++        }
+         // LOGD("Fingerprint: 0x%.4x", msg->fingerprint);
+         break;
+       case STUN_ATTR_TYPE_ICE_CONTROLLED:
+@@ -213,7 +233,9 @@ void stun_parse_msg_buf(StunMessage* msg) {
+         // Do nothing
+         break;
+       default:
+-        LOGE("Unknown Attribute Type: 0x%04x", ntohs(attr->type));
++        /* Not an error, and not worth a line: sixty fit in a packet, and the console
++           takes 12 ms for each. */
++        LOGD("Unknown Attribute Type: 0x%04x", ntohs(attr->type));
+         break;
+     }
+ 
+@@ -236,26 +258,34 @@ int stun_msg_write_attr(StunMessage* msg, StunAttrType type, uint16_t length, ch
+   StunHeader* header = (StunHeader*)msg->buf;
+ 
+   StunAttribute* stun_attr = (StunAttribute*)(msg->buf + msg->size);
++  size_t size = sizeof(StunAttribute) + 4 * ((length + 3) / 4);
++
++  if (msg->size + size + STUN_CLOSING_SIZE > sizeof(msg->buf)) {
++    LOGE("STUN attribute 0x%04x of %d bytes does not fit", type, length);
++    return -1;
++  }
+ 
+   stun_attr->type = htons(type);
+   stun_attr->length = htons(length);
+   if (value)
+     memcpy(stun_attr->value, value, length);
++  /* Zero the 0-3 padding bytes after the value, so no uninitialised stack byte is sent
++     as part of the attribute or folded into the FINGERPRINT. */
++  memset(stun_attr->value + length, 0, size - sizeof(StunAttribute) - length);
+ 
+-  length = 4 * ((length + 3) / 4);
+-  header->length = htons(ntohs(header->length) + sizeof(StunAttribute) + length);
++  header->length = htons(ntohs(header->length) + size);
+ 
+-  msg->size += length + sizeof(StunAttribute);
++  msg->size += size;
+ 
+   switch (type) {
+     case STUN_ATTR_TYPE_REALM:
+-      memcpy(msg->realm, value, length);
++      stun_keep_text(msg->realm, sizeof(msg->realm), value, length);
+       break;
+     case STUN_ATTR_TYPE_NONCE:
+-      memcpy(msg->nonce, value, length);
++      stun_keep_text(msg->nonce, sizeof(msg->nonce), value, length);
+       break;
+     case STUN_ATTR_TYPE_USERNAME:
+-      memcpy(msg->username, value, length);
++      stun_keep_text(msg->username, sizeof(msg->username), value, length);
+       break;
+     default:
+       break;
+@@ -354,7 +384,13 @@ StunMsgType stun_is_stun_msg(uint8_t *buf, size_t size) {
+ int stun_msg_is_valid(uint8_t* buf, size_t size, char* password) {
+   StunMessage msg;
+ 
++  if (size < sizeof(StunHeader) + STUN_CLOSING_SIZE || size > sizeof(msg.buf)) {
++    return -1;
++  }
++
++  memset(&msg, 0, sizeof(msg));
+   memcpy(msg.buf, buf, size);
++  msg.size = size;
+ 
+   stun_parse_msg_buf(&msg);
+ 
+--- a/src/stun.h
++++ b/src/stun.h
+@@ -89,7 +89,7 @@ struct StunMessage {
+   char message_integrity[20];
+   char username[128];
+   char realm[64];
+-  char nonce[64];
++  char nonce[128];  // less than 128 characters, RFC 8489; some TURN servers send 80
+   Address mapped_addr;
+   Address relayed_addr;
+   uint8_t buf[STUN_ATTR_BUF_SIZE];
+@@ -100,7 +100,7 @@ void stun_msg_create(StunMessage* msg, uint16_t type);
+ 
+ int stun_set_mapped_address(char* value, uint8_t* mask, Address* addr);
+ 
+-void stun_get_mapped_address(char* value, uint8_t* mask, Address* addr);
++void stun_get_mapped_address(char* value, int length, uint8_t* mask, Address* addr);
+ 
+ void stun_msg_parse(StunMessage* msg, uint8_t* buf, size_t len);
  
